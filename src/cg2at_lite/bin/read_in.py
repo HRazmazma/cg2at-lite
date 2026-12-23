@@ -10,11 +10,28 @@ from cg2at_lite.bin.exceptions import CG2ATError, InputError, FragmentNotFoundEr
 
 
 
+#### names of the Go-model virtual sites (martinize2 -go-atomname): CA by default, on top of the single BB bead; the
+#### high-resolution model has a CA bead of its own, so there they are called VS
+GO_SITE_NAMES = ('CA', 'VS')
+
+def is_go_site(line_sep: dict) -> bool:
+    """True for a Go-model virtual site of a protein residue.
+
+    martinize2 -go adds one per residue, on top of a backbone bead and listed after the molecule's last residue. They
+    stand for no atoms, so no fragment has them. A bead that the residue's fragment does have (CA of the N/CA/C/O
+    backbone) is never taken for one.
+    """
+    return (line_sep['atom_name'] in GO_SITE_NAMES
+            and line_sep['residue_name'] in g_var.p_residues
+            and line_sep['atom_name'] not in g_var.res_top[line_sep['residue_name']]['GROUPS'])
+
+
 def read_initial_cg_pdb(test: bool = False) -> str:
     if not test:
         print('\nReading coarse-grained input:\n')
     residue_list: dict = {}
     count = 0
+    go_sites = 0
     residue_prev: Optional[dict] = None
     line_sep_prev: Optional[dict] = None
     with open(g_var.input_directory+'CG_INPUT.pdb', 'r') as pdb_input:
@@ -29,7 +46,9 @@ def read_initial_cg_pdb(test: bool = False) -> str:
             line_sep['atom_name'], line_sep['residue_name'] = swap(
                 line_sep['atom_name'], line_sep['residue_name'], line_sep['residue_id']
             )
-            if 'SKIP' not in [line_sep['atom_name'].upper(), line_sep['residue_name'].upper()]:
+            if is_go_site(line_sep):
+                go_sites += 1
+            elif 'SKIP' not in [line_sep['atom_name'].upper(), line_sep['residue_name'].upper()]:
                 add_residue_to_dictionary(line_sep)
                 if residue_prev is None:
                     residue_prev = line_sep.copy()
@@ -51,13 +70,12 @@ def read_initial_cg_pdb(test: bool = False) -> str:
                     }
                     residue_prev = line_sep.copy()
                     line_sep_prev = line_sep.copy()
-                if line_val + 1 == len(pdb_lines_atoms):
-                    residue_list[line_sep['atom_name']] = {
-                        'residue_name': line_sep['residue_name'],
-                        'coord': np.array([line_sep['x'], line_sep['y'], line_sep['z']]),
-                    }
-                    add_to_cg_database(line_sep, count, residue_list)
+        #### the last residue; the file may end in skipped beads or Go sites
+        if residue_list:
+            add_to_cg_database(line_sep_prev, count, residue_list)
     gen.finish_progress('Reading CG input', len(pdb_lines_atoms))
+    if go_sites and not test:
+        print('Ignored '+str(go_sites)+' Go-model virtual sites of the protein (they stand for no atoms)')
     for key in g_var.cg_residues:
         if len(g_var.cg_residues[key]) == 0:
             raise CG2ATError('there is an issue with the residue type: ' + key)
