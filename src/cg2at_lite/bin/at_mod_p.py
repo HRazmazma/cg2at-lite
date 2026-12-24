@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 
 import os, sys
+import heapq
 import numpy as np
-import difflib
+from scipy.optimize import linear_sum_assignment
 from scipy.spatial import cKDTree
 import copy
 from cg2at_lite.bin import gen, g_var, at_mod, read_in
@@ -67,6 +68,86 @@ def build_multi_residue_atomistic_system(cg_residues, sys_type):
         for chain in range(chain_count):
             g_var.skip_disul[chain]=False
     return coord_atomistic
+
+CHAIN_CONTACT = 6   # A; beads of two CG chains closer than this are in contact
+
+def periodic_contacts(beads):
+#### contacts[a][b] = {(x, y, z): distance}: the box vectors to add to chain b to put it in contact with chain a.
+#### beads is a list of coordinate arrays, one for each chain
+    owner = np.repeat(np.arange(len(beads)), [len(xyz) for xyz in beads])
+    xyz = np.concatenate(beads)
+    inverse = np.linalg.inv(g_var.r_b_vec)
+    cell = np.floor(xyz.dot(inverse.T)).astype(int)
+    wrapped = xyz-cell.dot(g_var.r_b_vec.T)
+    margin = CHAIN_CONTACT*np.linalg.norm(inverse, axis=1)      #### the contact distance in fractions of the box
+    copies, copy_of, copy_cell = [], [], []
+    for image in np.stack(np.meshgrid(*[(-1, 0, 1)]*3), axis=-1).reshape(-1, 3):
+        moved = wrapped+image.dot(g_var.r_b_vec.T)
+        fraction = moved.dot(inverse.T)
+        near = np.flatnonzero(np.all((fraction > -margin) & (fraction < 1+margin), axis=1))
+        copies.append(moved[near])
+        copy_of.append(near)
+        copy_cell.append(image-cell[near])
+    copy_of, copy_cell = np.concatenate(copy_of), np.concatenate(copy_cell)
+    pairs = cKDTree(wrapped).sparse_distance_matrix(cKDTree(np.concatenate(copies)), CHAIN_CONTACT, output_type='ndarray')
+    pairs = pairs[owner[pairs['i']] != owner[copy_of[pairs['j']]]]
+    contacts = [{} for _ in beads]
+    if len(pairs):
+        rows = np.column_stack((owner[pairs['i']], owner[copy_of[pairs['j']]], copy_cell[pairs['j']]+cell[pairs['i']]))
+        rows, group = np.unique(rows, axis=0, return_inverse=True)
+        distance = np.full(len(rows), np.inf)
+        np.minimum.at(distance, group.ravel(), pairs['v'])
+        for (a, b, *shift), value in zip(rows.tolist(), distance.tolist()):
+            contacts[a].setdefault(b, {})[tuple(shift)] = value
+    return contacts
+
+def gather_protein_chains(coord_atomistic):
+#### The chains of a complex are separate molecules, so a simulation frame often has them in different periodic images.
+#### Put chains that are in contact through a box edge side by side, with the centre of every complex in the box (beads,
+#### built atoms and backbone). Chains in contact as they are stay so. Returns the chains moved relative to their complex
+    chains = list(coord_atomistic)
+    if len(chains) < 2 or g_var.args.box is not None:
+        return []
+    cg = g_var.cg_residues['PROTEIN']
+    beads = [np.array([bead['coord'] for residue in coord_atomistic[chain] for bead in cg[residue].values()], dtype=float)
+             for chain in chains]
+    contacts = periodic_contacts(beads)
+    shift, joined = {}, []
+    for first in range(len(chains)):
+        if first in shift:
+            continue
+        shift[first] = np.zeros(3, dtype=int)
+        members, waiting = [first], []
+        while True:
+            for other, images in contacts[members[-1]].items():
+                for image, distance in images.items():
+                    away = tuple((shift[members[-1]]+image).tolist())
+    #### chains that touch as they are come first, then the shortest distance
+                    heapq.heappush(waiting, (any(away), distance, other, away))
+            while waiting and waiting[0][2] in shift:
+                heapq.heappop(waiting)
+            if not waiting:
+                break
+            other, away = heapq.heappop(waiting)[2:]
+            shift[other] = np.array(away)
+            members.append(other)
+        usual = max(map(tuple, (shift[i].tolist() for i in members)), key=[tuple(shift[i].tolist()) for i in members].count)
+        joined += [chains[i] for i in sorted(members) if tuple(shift[i].tolist()) != usual]
+        centre = np.mean(np.concatenate([beads[i]+shift[i].dot(g_var.r_b_vec.T) for i in members]), axis=0)
+        for i in members:
+            shift[i] = shift[i]-np.floor(np.linalg.solve(g_var.r_b_vec, centre)).astype(int)
+    for i, chain in enumerate(chains):
+        if not np.any(shift[i]):
+            continue
+        vector = np.dot(g_var.r_b_vec, shift[i])
+        for residue in coord_atomistic[chain]:
+            for site in list(cg[residue].values())+list(coord_atomistic[chain][residue].values()):
+                site['coord'] = site['coord']+vector
+        g_var.backbone_coords[chain] = [np.append(xyz[:3]+vector, xyz[3:]) for xyz in g_var.backbone_coords[chain]]
+    if joined:
+        print('Moved chain '+', '.join(map(str, sorted(joined)))+' of the protein by a box length, next to the chains it touches '
+              'across the periodic boundary\n')
+    return joined
 
 ################# Fixes disulphide bond, martini cysteine bone is too far apart to be picked up by pdb2gmx. 
 #### 
@@ -141,6 +222,25 @@ def find_disulphide_bonds_de_novo():
                             if disul:
                                 g_var.user_cys_bond[chain].append([cys_resid[query[0]],cys_resid[query[1]]])
                         done_query.append(query)
+
+def find_disulphide_bonds_between_chains():
+#### Every chain gets its own topology, so a disulphide bond between two chains (insulin, antibodies) cannot be made.
+#### Say so, instead of leaving two reduced cysteines side by side without a word. Bonded SC1 beads are 2.4 A apart
+    cysteines, chain_resid = [], []
+    for chain in g_var.coord_atomistic:
+        for number, residue in enumerate(g_var.coord_atomistic[chain]):
+            beads = g_var.cg_residues['PROTEIN'][residue]
+            if 'SC1' in beads and beads['SC1']['residue_name'] == 'CYS':
+                cysteines.append(beads['SC1']['coord'])
+                chain_resid.append((chain, number))
+    if len(cysteines) < 2:
+        return []
+    pairs = [(chain_resid[a], chain_resid[b]) for a, b in sorted(cKDTree(cysteines).query_pairs(3))
+             if chain_resid[a][0] != chain_resid[b][0]]
+    for (chain_1, resid_1), (chain_2, resid_2) in pairs:
+        print('WARNING: CYS '+str(resid_1)+' of chain '+str(chain_1)+' and CYS '+str(resid_2)+' of chain '+str(chain_2)+
+              ' look disulphide bonded. CG2AT cannot bond two chains: both are built reduced')
+    return pairs
 
 def correct_disulphide_bonds(coordinates_atomistic):
     for chain in coordinates_atomistic:
@@ -287,32 +387,44 @@ def check_sequence():
                 g_var.seq_at['PROTEIN'] = add_to_sequence(g_var.seq_at['PROTEIN'], g_var.atomistic_protein_input_raw[chain][resid][atom]['res_type'], chain)
                 break
 
+def find_sequence(sequence, within):
+#### position of sequence in within, None if it is not there
+    for start in range(len(within)-len(sequence)+1):
+        if within[start:start+len(sequence)] == sequence:
+            return start
+    return None
+
 def align_chain_sequence(sys_type):
-    cg_sequence = copy.deepcopy(g_var.seq_cg) 
+#### Place every chain of the supplied structure, or part of a chain if it has gaps, on a CG chain with that sequence:
+####   - the CG chain that holds the part before it, if both have the same chain ID
+####   - a CG chain it covers from end to end
+####   - the first CG chain it fits in, but not one that a complete chain still to come needs
+    seq_at, seq_cg = g_var.seq_at[sys_type], g_var.seq_cg[sys_type]
+    cg_sequence = copy.deepcopy(seq_cg)
+    to_come = [seq_at[chain] for chain in range(len(g_var.atomistic_protein_input_raw))]
+    last_chain = {}
     for chain_at in range(len(g_var.atomistic_protein_input_raw)):
-        skip_sequence=False
-        chain_cg=0
-        s = difflib.SequenceMatcher(None, g_var.seq_at[sys_type][chain_at], cg_sequence[sys_type][chain_cg], autojunk=False)
-        seq_info = s.get_matching_blocks()
-        while seq_info[0][2] != len(g_var.seq_at[sys_type][chain_at]):
-            if chain_cg >= len(cg_sequence[sys_type])-1:
-                print('\nCannot find a match for user supplied chain: '+str(chain_at))#+'\n\nAtomistic chain:\n'+str(seq_user[chain_at]),'\n\nIn CG:\n'+str(sequence))
-                skip_sequence = True
-                break
-            else:
-                chain_cg+=1
-                s = difflib.SequenceMatcher(None, g_var.seq_at[sys_type][chain_at], cg_sequence[sys_type][chain_cg], autojunk=False)
-                seq_info = s.get_matching_blocks()
-        if not skip_sequence:
-            temp={}
-            if chain_cg not in g_var.atomistic_protein_input_aligned:
-                g_var.atomistic_protein_input_aligned[chain_cg]={}
-            if seq_info[0][2] == len(g_var.seq_at[sys_type][chain_at]):
-                for resid,  residue in enumerate(g_var.atomistic_protein_input_raw[chain_at]):
-                    temp[resid + seq_info[0][1]] = g_var.atomistic_protein_input_raw[chain_at][residue]
-                g_var.atomistic_protein_input_aligned[chain_cg][str(seq_info[0][1])+':'+str(seq_info[0][1]+seq_info[0][2])]=temp  
-            cg_sequence[sys_type][chain_cg] = mask_sequence(cg_sequence[sys_type][chain_cg], seq_info[0][1], seq_info[0][1]+seq_info[0][2])
-            g_var.cg_chain_group[chain_at]=chain_cg
+        sequence = to_come.pop(0)
+        chain_id = next((atom.get('chain') for residue in g_var.atomistic_protein_input_raw[chain_at].values()
+                         for atom in residue.values()), None)
+        places = {chain: find_sequence(sequence, cg_sequence[chain]) for chain in cg_sequence}
+        def preference(chain):
+            if last_chain.get(chain_id) == chain:
+                return 0
+            if cg_sequence[chain] == sequence:
+                return 1
+            free = [other for other in cg_sequence if cg_sequence[other] == seq_cg[chain]]
+            return 3 if chain in free and len(free) <= to_come.count(seq_cg[chain]) else 2
+        places = {chain: start for chain, start in places.items() if start is not None}
+        if not places:
+            print('\nCannot find a match for user supplied chain: '+str(chain_at))#+'\n\nAtomistic chain:\n'+str(seq_user[chain_at]),'\n\nIn CG:\n'+str(sequence))
+            continue
+        chain_cg = min(places, key=lambda chain: (preference(chain), chain))
+        start, end = places[chain_cg], places[chain_cg]+len(sequence)
+        part = {start+resid: residue for resid, residue in enumerate(g_var.atomistic_protein_input_raw[chain_at].values())}
+        g_var.atomistic_protein_input_aligned.setdefault(chain_cg, {})[str(start)+':'+str(end)] = part
+        cg_sequence[chain_cg] = mask_sequence(cg_sequence[chain_cg], start, end)
+        g_var.cg_chain_group[chain_at] = last_chain[chain_id] = chain_cg
 
     check_chain_alignment_coverage(sys_type)
 
@@ -327,18 +439,93 @@ def align_chain_sequence(sys_type):
         print(gen.print_sequnce_info('PROTEIN'))
 
 def sort_chains(sys_type):
-    if g_var.group_chains is None:
-        g_var.group_chains = {}
-        for i in range(len(g_var.seq_at[sys_type])):
-            g_var.group_chains[i] = i
-    elif g_var.group_chains == 'chain':
-        g_var.group_chains = g_var.cg_chain_group
-    elif g_var.group_chains == 'all':
-        g_var.group_chains = {}
-        for i in range(len(g_var.cg_chain_group)):
-            g_var.group_chains[i] = 0
+#### -group names the chains of the supplied structure. Turn it into group_chains[CG chain] = rigid body it is fitted in,
+#### for every CG chain with a supplied structure
+    chains = sorted(g_var.atomistic_protein_input_aligned)
+    if g_var.group_chains is None or g_var.group_chains == 'chain':
+        g_var.group_chains = {chain: chain for chain in chains}
+        return
+    if g_var.group_chains == 'all':
+        g_var.group_chains = {chain: 0 for chain in chains}
+    elif isinstance(g_var.group_chains, dict):
+        unknown = sorted(set(g_var.group_chains) - set(g_var.atomistic_protein_input_raw))
+        if unknown:
+            raise InputError('-group names chain '+', '.join(map(str, unknown))+', but the supplied structure has chains 0 to '+
+                             str(len(g_var.atomistic_protein_input_raw)-1)+' (a gap in a chain also starts a new one)')
+        groups = {}
+        for supplied, group in g_var.group_chains.items():
+            if supplied in g_var.cg_chain_group and groups.setdefault(g_var.cg_chain_group[supplied], group) != group:
+                raise InputError('-group puts two parts of CG chain '+str(g_var.cg_chain_group[supplied])+' in different '
+                                 'groups. Its parts are chains '+', '.join(str(part) for part, chain in
+                                 sorted(g_var.cg_chain_group.items()) if chain == g_var.cg_chain_group[supplied])+
+                                 ' of the supplied structure')
+    #### a chain that is in no group is fitted on its own
+        g_var.group_chains = {chain: groups.get(chain, 'chain '+str(chain)) for chain in chains}
     else:
         raise CG2ATError('Failed to parse chain sorting')
+    match_identical_chains(sys_type)
+
+def match_identical_chains(sys_type):
+#### Supplied chains are given to CG chains of the same sequence in the order of the two files. Fitted one by one, any
+#### order will do, but in a rigid group a homomer whose chains are listed in another order lands on the wrong chains.
+#### Put the supplied complex on the CG one by one chain at a time, pair the other chains by distance, and keep the
+#### pairing whose groups fit the CG best. chains are the supplied ones, named after the CG chain they were given to
+    aligned, seq_cg = g_var.atomistic_protein_input_aligned, g_var.seq_cg[sys_type]
+    chains = sorted(aligned)
+    if len(set(map(tuple, seq_cg.values()))) == len(seq_cg):
+        return
+    cg = {chain: np.array([xyz[:3] for xyz in g_var.backbone_coords[chain]]) for chain in seq_cg}
+    at, covered = {}, {}         #### backbone of the supplied residues, and their position in the chain
+    for chain in chains:
+        centres, covered[chain] = [], []
+        for part in aligned[chain].values():
+            for position, residue in part.items():
+                atoms = np.array([[*atom['coord'], atom['frag_mass']] for atom in residue.values() if atom['frag_mass'] > 0])
+                if len(atoms):
+                    centres.append(np.average(atoms[:,:3], axis=0, weights=atoms[:,3]))
+                    covered[chain].append(position)
+        at[chain] = np.array(centres)
+        if not centres or len(cg[chain]) != len(seq_cg[chain]):
+            return
+    def fit(mobile, target):
+        return at_mod.kabsch_rotate(mobile-mobile.mean(axis=0), target-target.mean(axis=0))
+    def deviation(pairs):
+        total = 0
+        for group in set(g_var.group_chains.values()):
+            members = [chain for chain in chains if g_var.group_chains[chain] == group]
+            mobile = np.concatenate([at[chain] for chain in members])
+            target = np.concatenate([cg[pairs[chain]][covered[chain]] for chain in members])
+            moved = (mobile-mobile.mean(axis=0)).dot(fit(mobile, target))
+            total += np.sum((moved-(target-target.mean(axis=0)))**2)
+        return np.sqrt(total/sum(map(len, at.values())))
+    same = {chain: [other for other in seq_cg if seq_cg[other] == seq_cg[chain]] for chain in chains}
+    column = {chain: number for number, chain in enumerate(seq_cg)}
+    best = {chain: chain for chain in chains}
+    first = lowest = deviation(best)
+    #### any one chain shows where the rest of a complex goes, so in a large one (a capsid) it is enough to try a few
+    for source in sorted(chains, key=lambda chain: -len(at[chain]))[:12]:
+        for target in same[source]:
+            if lowest < 2:       #### A; no other order is better than that
+                break
+            on_target = cg[target][covered[source]]
+            rotation = fit(at[source], on_target)
+            cost = np.full((len(chains), len(seq_cg)), 1e6)
+            for row, chain in enumerate(chains):
+                moved = (at[chain]-at[source].mean(axis=0)).dot(rotation)+on_target.mean(axis=0)
+                away = np.array([cg[other] for other in same[chain]])[:,covered[chain]]-moved
+                cost[row, [column[other] for other in same[chain]]] = np.sqrt(np.mean(np.sum(away**2, axis=2), axis=1))
+            pairs = {chains[row]: list(seq_cg)[number] for row, number in zip(*linear_sum_assignment(cost))}
+            value = deviation(pairs)
+            if value < lowest-0.01:
+                best, lowest = pairs, value
+    if any(chain != supplied for supplied, chain in best.items()):
+        print('Identical chains of the supplied structure are in another order than in the CG system. Reordered them for '
+              '-group: RMSD to the CG {:.1f} -> {:.1f} A'.format(first, lowest))
+        g_var.atomistic_protein_input_aligned = {best[chain]: aligned[chain] for chain in chains}
+        g_var.group_chains = {best[chain]: g_var.group_chains[chain] for chain in chains}
+        g_var.cg_chain_group = {number: best[chain] for number, chain in g_var.cg_chain_group.items()}
+        g_var.skip_disul = dict.fromkeys(g_var.skip_disul, False)
+        check_chain_alignment_coverage(sys_type)
 
 
 def check_chain_alignment_coverage(sys_type):
@@ -468,7 +655,7 @@ def apply_rotations_to_chains(final_coordinates_atomistic, atomistic_protein_cen
     for chain in range(len(final_coordinates_atomistic)):
         rotations=[]
         if chain in atomistic_protein_centered:
-            rotate_chain=at_mod.kabsch_rotate(at_com_group[g_var.group_chains[chain]]-cg_com[g_var.group_chains[chain]][0], cg_com_group[g_var.group_chains[chain]]-cg_com[g_var.group_chains[chain]][0])
+            rotate_chain=at_mod.kabsch_rotate(at_com_group[g_var.group_chains[chain]]-cg_com[chain][0], cg_com_group[g_var.group_chains[chain]]-cg_com[chain][0]) ## cg_com[chain] is the centre of its group
             for part_val, part in enumerate(atomistic_protein_centered[chain]):
                 if chain in g_var.group_chains:
                     rotations.append(rotate_chain)
@@ -591,6 +778,52 @@ def find_connect(coord, P_R, HN, O, at_start, count):
                                                                                                          '1', str(count),'2', '0', str(np.round(dist,4)), str(np.round(dist+0.01,4)), '1'))
     return count, disres 
 
+########################################################### Final structures
+
+def nearest_image(coord, target):
+#### shift by whole box vectors that brings the centre of coord nearest to the centre of target
+    away = np.mean(target, axis=0)-np.mean(coord, axis=0)
+    return np.dot(g_var.r_b_vec, np.round(np.linalg.solve(g_var.r_b_vec, away)))
+
+def label_protein_chains(final_pdb):
+#### GROMACS writes a PDB without chain IDs, with every chain in its own periodic image. Give the protein chains of a
+#### final structure the letters A, B, C, ..., end each with TER and put it in the periodic image of its CG chain
+    names = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789'
+    lengths = cg_chain_lengths()
+    if len(lengths) < 2:
+        return
+    with open(final_pdb) as pdb_input:
+        lines = pdb_input.readlines()
+    rows, last = [[] for _ in lengths], None
+    chain, residues = 0, 0
+    for number, line in enumerate(lines):
+        if not line.startswith('ATOM') or line[17:21].strip() not in g_var.p_residues+list(g_var.alt_res_name):
+            if chain == len(lengths)-1 and residues == lengths[chain]:
+                break
+            continue
+        residue = line[17:27]
+        if residue != last:
+            last = residue
+            if residues == lengths[chain]:
+                if chain == len(lengths)-1:
+                    break
+                chain, residues = chain+1, 0
+            residues += 1
+        rows[chain].append(number)
+    if chain != len(lengths)-1 or residues != lengths[chain]:
+        print('WARNING: could not tell the protein chains apart in '+final_pdb+', it has no chain IDs')
+        return
+    for chain, numbers in enumerate(rows):
+        xyz = np.array([[float(lines[n][i:i+8]) for i in (30, 38, 46)] for n in numbers])
+        backbone = xyz[[lines[n][12:16].strip() in ('N', 'CA', 'C', 'O') for n in numbers]]
+        xyz += nearest_image(backbone, np.array(g_var.backbone_coords[chain])[:,:3])
+        for n, (x, y, z) in zip(numbers, xyz):
+            lines[n] = lines[n][:21]+names[chain % len(names)]+lines[n][22:30]+'{:8.3f}{:8.3f}{:8.3f}'.format(x, y, z)+lines[n][54:]
+        if not lines[numbers[-1]+1].startswith('TER'):
+            lines[numbers[-1]] += 'TER\n'
+    with open(final_pdb, 'w') as pdb_output:
+        pdb_output.writelines(lines)
+
 ########################################################### RMSD
 
 def cg_chain_lengths():
@@ -708,6 +941,7 @@ def RMSD_measure_aligned(Final_structure):
         initial_backbone = get_coordinates(initial_structure, P_R, 0)
         seg_rmsd[chain]=[]
         for segment in range(len(final_backbone)):
+            initial_backbone[segment][:,:3] += nearest_image(initial_backbone[segment][:,:3], final_backbone[segment][:,:3])
             initial_backbone_fitted = RMSD_align(initial_backbone[segment][:,:3],final_backbone[segment][:,:3])
             total_initial = np.append(total_initial, initial_backbone_fitted)
             total_final = np.append(total_final, final_backbone[segment][:,:3])

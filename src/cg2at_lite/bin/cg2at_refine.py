@@ -111,6 +111,8 @@ Contact: hafez.razmazma@warwick.ac.uk
 import os
 import sys
 import shutil
+import string
+import itertools
 import subprocess
 import warnings
 import argparse
@@ -137,7 +139,7 @@ from matplotlib.patches import Polygon
 from matplotlib.collections import PatchCollection
 
 import MDAnalysis as mda
-from MDAnalysis.lib.distances import calc_dihedrals
+from MDAnalysis.lib.distances import calc_dihedrals, minimize_vectors
 from scipy.stats import circmean, circstd
 
 # ── Suppress expected MDAnalysis warnings ─────────────────────────────────────
@@ -786,7 +788,34 @@ def _cg_backbone_positions(cg_file, bb_type):
     if len(beads) == 0:
         # Fallback: try protein selection
         beads = u.select_atoms(f"protein and name {sel_name}")
-    return beads.positions.copy()
+    return _join_across_box(beads.positions.astype(float), u.dimensions)
+
+
+def _join_across_box(positions, box):
+    """
+    Consecutive residues more than 10 Å apart that are neighbours across the periodic boundary are put side by
+    side: a frame taken straight from a trajectory can be wrapped into the box bead by bead.
+    """
+    if box is None or len(positions) < 2 or not np.all(box[:3] > 0):
+        return positions
+    steps   = np.diff(positions, axis=0)
+    nearest = minimize_vectors(steps, box)
+    across  = (np.linalg.norm(steps, axis=1) > 10) & (np.linalg.norm(nearest, axis=1) < 10)
+    steps[across] = nearest[across]
+    return positions[0] + np.vstack((np.zeros(3), np.cumsum(steps, axis=0)))
+
+
+def chain_lengths_from_pdb(pdb_file):
+    """Residues of each protein chain, from the chain IDs CG2AT writes for proteins of several chains; else None."""
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            residues = mda.Universe(pdb_file).select_atoms("protein").residues
+        ids = [res.atoms[0].chainID.strip() for res in residues]
+    except Exception:
+        return None
+    lengths = [len(list(run)) for _, run in itertools.groupby(ids)]
+    return lengths if len(lengths) > 1 and all(ids) else None
 
 
 def _kabsch_rmsd(pos_mobile, pos_ref):
@@ -808,10 +837,30 @@ def _kabsch_rmsd(pos_mobile, pos_ref):
     return float(np.round(np.sqrt(np.mean(np.sum(diff**2, axis=1))), 3))
 
 
-def calculate_rmsd_ca(pdb1, pdb2):
+def _kabsch_rmsd_per_chain(pos_mobile, pos_ref, chain_lengths=None):
+    """
+    RMSD of each chain, fitted on its own, for chains of these residue counts (default: one chain).
+    None if the residues do not add up.
+    """
+    if not chain_lengths:
+        chain_lengths = [len(pos_ref)]
+    if not len(pos_mobile) == len(pos_ref) == sum(chain_lengths):
+        return None
+    ends = np.cumsum(chain_lengths)[:-1]
+    return [_kabsch_rmsd(a, b) for a, b in zip(np.split(pos_mobile, ends), np.split(pos_ref, ends))]
+
+
+def _pooled_rmsd(rmsds, chain_lengths):
+    """One RMSD for all residues from the RMSDs of the chains."""
+    if len(rmsds) == 1:
+        return rmsds[0]
+    return float(np.round(np.sqrt(np.average(np.square(rmsds), weights=chain_lengths)), 3))
+
+
+def calculate_rmsd_ca(pdb1, pdb2, chain_lengths=None):
     """
     Pairwise Cα RMSD between two AA structures after Kabsch alignment.
-    Standard ÷N formula.
+    Standard ÷N formula. With chain_lengths, each chain is fitted on its own.
     """
     if not pdb1 or not pdb2:
         return np.nan
@@ -826,9 +875,21 @@ def calculate_rmsd_ca(pdb1, pdb2):
         ca2 = u2.select_atoms("protein and name CA")
         if len(ca1) == 0 or len(ca1) != len(ca2):
             return np.nan
-        return _kabsch_rmsd(ca2.positions.copy(), ca1.positions.copy())
+        rmsds = _kabsch_rmsd_per_chain(ca2.positions.copy(), ca1.positions.copy(), chain_lengths)
+        if rmsds is None:       # residues MDAnalysis does not count as protein: fit all chains as one
+            return _kabsch_rmsd(ca2.positions.copy(), ca1.positions.copy())
+        return _pooled_rmsd(rmsds, chain_lengths)
     except Exception:
         return np.nan
+
+
+def calculate_rmsd_vs_cg_per_chain(aa_pdb, cg_file, chain_lengths):
+    """calculate_rmsd_vs_cg for each chain, fitted on its own: a list, or None if the residues do not add up."""
+    try:
+        return _kabsch_rmsd_per_chain(_backbone_com_per_residue(aa_pdb),
+                                      _cg_backbone_positions(cg_file, _detect_cg_backbone_type(cg_file)), chain_lengths)
+    except Exception:
+        return None
 
 
 def calculate_rmsd_vs_cg(aa_pdb, cg_file):
@@ -853,12 +914,15 @@ def calculate_rmsd_vs_cg(aa_pdb, cg_file):
         return np.nan
 
 
-def print_rmsd_report(de_novo_pdb, aligned_pdb, restrained_pdb, cg_ref=None):
+def print_rmsd_report(de_novo_pdb, aligned_pdb, restrained_pdb, cg_ref=None, chain_lengths=None):
     """
     Print two-section backbone RMSD report.
 
     Section 1 — Backbone COM vs CG reference (only when cg_ref is provided)
     Section 2 — Pairwise Cα RMSD between De novo / Aligned / Restrained
+
+    With chain_lengths (residues per chain) of a protein with several chains, each chain is fitted on its own:
+    section 1 gets one line per chain, and the other values are over all residues.
 
     Returns rmsd_data dict for write_quality_dat().
     """
@@ -868,6 +932,8 @@ def print_rmsd_report(de_novo_pdb, aligned_pdb, restrained_pdb, cg_ref=None):
     print(f"{'─'*W}")
 
     has_aligned = aligned_pdb and os.path.exists(aligned_pdb)
+    if chain_lengths is not None and len(chain_lengths) < 2:
+        chain_lengths = None
 
     rmsd_data = {
         'rmsd_dn_cg'  : np.nan,
@@ -890,6 +956,17 @@ def print_rmsd_report(de_novo_pdb, aligned_pdb, restrained_pdb, cg_ref=None):
         rmsd_data['rmsd_rest_cg'] = calculate_rmsd_vs_cg(restrained_pdb, cg_ref)
         if has_aligned:
             rmsd_data['rmsd_al_cg'] = calculate_rmsd_vs_cg(aligned_pdb,  cg_ref)
+        rows = {'0': [rmsd_data['rmsd_dn_cg'], rmsd_data['rmsd_al_cg'], rmsd_data['rmsd_rest_cg']]}
+        if chain_lengths:
+            per_chain = {key: calculate_rmsd_vs_cg_per_chain(pdb, cg_ref, chain_lengths)
+                         for key, pdb in (('rmsd_dn_cg', de_novo_pdb), ('rmsd_al_cg', aligned_pdb if has_aligned else None),
+                                          ('rmsd_rest_cg', restrained_pdb)) if pdb}
+            if all(per_chain.values()):
+                for key, rmsds in per_chain.items():
+                    rmsd_data[key] = _pooled_rmsd(rmsds, chain_lengths)
+                rows = {str(c): [per_chain[key][c] if key in per_chain else np.nan
+                                 for key in ('rmsd_dn_cg', 'rmsd_al_cg', 'rmsd_rest_cg')]
+                        for c in range(len(chain_lengths))}
 
         col_w = 18
         print(f"\n  Backbone COM RMSD vs CG:\n")
@@ -903,11 +980,12 @@ def print_rmsd_report(de_novo_pdb, aligned_pdb, restrained_pdb, cg_ref=None):
         print(hdr)
         print(sep2)
 
-        row = f"   {'0':^7}  {rmsd_data['rmsd_dn_cg']:^{col_w}.3f}"
-        if has_aligned:
-            row += f"  {rmsd_data['rmsd_al_cg']:^{col_w}.3f}"
-        row += f"  {rmsd_data['rmsd_rest_cg']:^{col_w}.3f}"
-        print(row)
+        for chain, (de_novo, aligned, restrained) in rows.items():
+            row = f"   {chain:^7}  {de_novo:^{col_w}.3f}"
+            if has_aligned:
+                row += f"  {aligned:^{col_w}.3f}"
+            row += f"  {restrained:^{col_w}.3f}"
+            print(row)
     else:
         if cg_ref:
             print(f"\n  WARNING: CG reference not found: {cg_ref}")
@@ -918,10 +996,10 @@ def print_rmsd_report(de_novo_pdb, aligned_pdb, restrained_pdb, cg_ref=None):
     # ── Section 2: pairwise Cα RMSD ───────────────────────────────────────────
     print(f"\n  Pairwise Cα RMSD between converted structures:\n")
 
-    rmsd_data['rmsd_dn_rest'] = calculate_rmsd_ca(de_novo_pdb,   restrained_pdb)
+    rmsd_data['rmsd_dn_rest'] = calculate_rmsd_ca(de_novo_pdb,   restrained_pdb, chain_lengths)
     if has_aligned:
-        rmsd_data['rmsd_dn_al']   = calculate_rmsd_ca(de_novo_pdb,  aligned_pdb)
-        rmsd_data['rmsd_al_rest'] = calculate_rmsd_ca(aligned_pdb, restrained_pdb)
+        rmsd_data['rmsd_dn_al']   = calculate_rmsd_ca(de_novo_pdb,  aligned_pdb, chain_lengths)
+        rmsd_data['rmsd_al_rest'] = calculate_rmsd_ca(aligned_pdb, restrained_pdb, chain_lengths)
 
     col_w = 18
     if has_aligned:
@@ -1162,13 +1240,22 @@ def _classify_analytical_pro(phi, psi):
 # 14.  RAMACHANDRAN QUALITY ASSESSMENT
 # ══════════════════════════════════════════════════════════════════════════════
 
-def _get_phi_psi_all(pdb_file):
+def _chain_labels(chain_lengths, n_res):
+    """'A:', 'B:', ... for each residue of a protein with several chains, '' for one chain."""
+    if not chain_lengths or len(chain_lengths) < 2 or sum(chain_lengths) != n_res:
+        return [''] * n_res
+    letters = string.ascii_uppercase + string.ascii_lowercase + string.digits
+    return [letters[c % len(letters)] + ':' for c, length in enumerate(chain_lengths) for _ in range(length)]
+
+
+def _get_phi_psi_all(pdb_file, chain_lengths=None):
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         u        = mda.Universe(pdb_file)
     protein  = u.select_atoms("protein")
     residues = protein.residues
     n_res    = len(residues)
+    chains   = _chain_labels(chain_lengths, n_res)
     result   = []
     for i, res in enumerate(residues):
         if i == 0 or i == n_res - 1:
@@ -1181,13 +1268,17 @@ def _get_phi_psi_all(pdb_file):
             CA_curr = res.atoms.select_atoms("name CA")[0].position
             C_curr  = res.atoms.select_atoms("name C")[0].position
             N_next  = nxt.atoms.select_atoms("name N")[0].position
+            # first or last residue of a chain: no φ or ψ across to the next chain
+            if max(np.linalg.norm(C_prev - N_curr),
+                   np.linalg.norm(C_curr - N_next)) > 3.0:
+                continue
             phi = np.degrees(calc_dihedrals(
                 C_prev[np.newaxis], N_curr[np.newaxis],
                 CA_curr[np.newaxis], C_curr[np.newaxis])[0])
             psi = np.degrees(calc_dihedrals(
                 N_curr[np.newaxis], CA_curr[np.newaxis],
                 C_curr[np.newaxis], N_next[np.newaxis])[0])
-            result.append((f"{res.resname}{res.resid}", phi, psi, res.resname))
+            result.append((f"{chains[i]}{res.resname}{res.resid}", phi, psi, res.resname))
         except Exception:
             pass
     return result
@@ -1209,10 +1300,10 @@ def _make_stats(favoured, allowed, outliers, gly_pro=None):
 
 
 def assess_ramachandran(pdb_file, Z=None, phi_bins=None, psi_bins=None,
-                         rama500_general=None):
+                         rama500_general=None, chain_lengths=None):
     if not pdb_file or not os.path.exists(pdb_file):
         return None
-    all_res  = _get_phi_psi_all(pdb_file)
+    all_res  = _get_phi_psi_all(pdb_file, chain_lengths)
     favoured, allowed, outliers, gly_pro = [], [], [], []
     for label, phi, psi, resname in all_res:
         if resname in SPECIAL_RES:
@@ -1234,10 +1325,10 @@ def assess_ramachandran(pdb_file, Z=None, phi_bins=None, psi_bins=None,
     return _make_stats(favoured, allowed, outliers, gly_pro)
 
 
-def assess_ramachandran_gly(pdb_file, rama500_gly=None):
+def assess_ramachandran_gly(pdb_file, rama500_gly=None, chain_lengths=None):
     if not pdb_file or not os.path.exists(pdb_file):
         return None
-    all_res  = _get_phi_psi_all(pdb_file)
+    all_res  = _get_phi_psi_all(pdb_file, chain_lengths)
     favoured, allowed, outliers = [], [], []
     for label, phi, psi, resname in all_res:
         if resname != 'GLY':
@@ -1256,10 +1347,10 @@ def assess_ramachandran_gly(pdb_file, rama500_gly=None):
     return _make_stats(favoured, allowed, outliers)
 
 
-def assess_ramachandran_pro(pdb_file, rama500_pro=None):
+def assess_ramachandran_pro(pdb_file, rama500_pro=None, chain_lengths=None):
     if not pdb_file or not os.path.exists(pdb_file):
         return None
-    all_res  = _get_phi_psi_all(pdb_file)
+    all_res  = _get_phi_psi_all(pdb_file, chain_lengths)
     favoured, allowed, outliers = [], [], []
     for label, phi, psi, resname in all_res:
         if resname != 'PRO':
@@ -1954,11 +2045,16 @@ def main():
         cg_ref = None
         print("  CG reference : not found — pairwise RMSD only")
 
+    chain_lengths = chain_lengths_from_pdb(outputs['de_novo_pdb'])
+    if chain_lengths:
+        print(f"  WARNING: the protein has {len(chain_lengths)} chains, and this command restrains only the first one. "
+              "Use cg2at_lite -refine to refine them all")
     rmsd_data = print_rmsd_report(
         de_novo_pdb    = outputs['de_novo_pdb'],
         aligned_pdb    = outputs['aligned_pdb'],
         restrained_pdb = out_pdb,
         cg_ref         = cg_ref,
+        chain_lengths  = chain_lengths,
     )
 
     # ── Load reference data ────────────────────────────────────────────────────
@@ -1998,9 +2094,9 @@ def main():
     def assess(pdb):
         if not pdb or not os.path.exists(pdb):
             return None, None, None
-        g   = assess_ramachandran(pdb, Z, phi_bins, psi_bins, rama500_general_data)
-        gly = assess_ramachandran_gly(pdb, rama500_gly_data)
-        pro = assess_ramachandran_pro(pdb, rama500_pro_data)
+        g   = assess_ramachandran(pdb, Z, phi_bins, psi_bins, rama500_general_data, chain_lengths)
+        gly = assess_ramachandran_gly(pdb, rama500_gly_data, chain_lengths)
+        pro = assess_ramachandran_pro(pdb, rama500_pro_data, chain_lengths)
         return g, gly, pro
 
     stats_dn_g,   stats_dn_gly,   stats_dn_pro   = assess(outputs['de_novo_pdb'])

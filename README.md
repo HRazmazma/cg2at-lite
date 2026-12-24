@@ -302,6 +302,12 @@ cg2at_lite -c cg.gro -a protein.pdb -group all
 cg2at_lite -c cg.gro -a protein.pdb -group 0,2 1,3
 ```
 
+- The numbers are those of the chains in the supplied structure, from 0. A gap in a chain also starts a new one: `-vv` lists them with the CG chain each one is placed on. A chain that is in no group is fitted on its own.
+- Identical chains can be in any order in the supplied structure.
+- Chains in contact across the periodic boundary are put side by side. This is skipped with `-box`.
+- The final PDB of a protein with several chains has the chain letters A, B, C, ... in the order of the CG input.
+- **Limitation:** a disulphide bond between two chains cannot be made, because each chain has its own topology. CG2AT2 prints a warning for each one it finds.
+
 ---
 
 ### Chain Duplication

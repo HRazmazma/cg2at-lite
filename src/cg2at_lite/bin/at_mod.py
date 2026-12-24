@@ -1460,6 +1460,7 @@ def correct_group_chirality(residue, resname, frag_template, groups, scale=1.0, 
 ### linked residue connectivity start
 
 BONDED_BB_MAX = 4.5  # A; bonded Martini backbone beads stay below this, unbonded ones repel beyond it
+BONDED_CN_MAX = 3.0  # A; likewise for the C and N beads of the high-resolution protein model (bonded: 1.7 at most)
 
 
 def cg_chain_break(residue_number, con_resid, xyz_cur, xyz_con):
@@ -1494,7 +1495,9 @@ def BB_connectivity(at_connections,cg_connections, cg_residues, at_residues, res
             xyz_cur = cg_residues[residue_number][BB_bead]['coord']
             if g_var.res_top[resname]['CONNECT'][BB_bead]['Con_Bd'][con] in cg_residues[con_resid]:
                 xyz_con = cg_residues[con_resid][g_var.res_top[resname]['CONNECT'][BB_bead]['Con_Bd'][con]]['coord']
-                if gen.calculate_distance(xyz_con, xyz_cur) < 6 and not cg_chain_break(residue_number, con_resid, xyz_cur, xyz_con):
+#### chains merged into one CG molecule are numbered straight on, so there only the distance shows where one ends
+                bonded = BONDED_CN_MAX if at_mod_p.explicit_backbone(cg_residues[residue_number]) else 6
+                if gen.calculate_distance(xyz_con, xyz_cur) < bonded and not cg_chain_break(residue_number, con_resid, xyz_cur, xyz_con):
                     cg_connections.append(xyz_con)
                     at_connections.append(at_residues[con_atoms[con]]['coord'])
                 else:

@@ -88,6 +88,7 @@ def _run() -> None:
         g_var.coord_atomistic = at_mod_p.build_multi_residue_atomistic_system(
             g_var.cg_residues, 'PROTEIN'
         )
+        at_mod_p.gather_protein_chains(g_var.coord_atomistic)
         if not g_var.user_at_input and g_var.args.v >= 1:
             print(gen.print_sequence_info('PROTEIN'))
         if g_var.args.refine is not None:
@@ -106,6 +107,7 @@ def _run() -> None:
             at_mod_p.find_disulphide_bonds_user_sup()
 
         at_mod_p.find_disulphide_bonds_de_novo()
+        at_mod_p.find_disulphide_bonds_between_chains()
         g_var.coord_atomistic = at_mod_p.correct_disulphide_bonds(g_var.coord_atomistic)
         final_coordinates_atomistic_de_novo = at_mod_p.finalise_novo_atomistic(
             g_var.coord_atomistic, 'PROTEIN'

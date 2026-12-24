@@ -22,7 +22,7 @@ traj_dih_guide.py and cg2at_refine.py (Hafez Razmazma).
 import os
 import contextlib
 import numpy as np
-from cg2at_lite.bin import g_var
+from cg2at_lite.bin import g_var, at_mod_p
 from cg2at_lite.bin.exceptions import InputError
 
 mda, tdg, refine = None, None, None   ## heavy optional dependencies, imported in check_input()
@@ -181,8 +181,10 @@ def report():
             pos += 1
     refine.write_tdc_bfactor_pdb(after, combined, final+'final_cg2at_de_novo_TDC.pdb')
 
+    chain_lengths = at_mod_p.cg_chain_lengths()
     cg_ref = g_var.input_directory+'CG_INPUT.pdb'
-    rmsd_data = refine.print_rmsd_report(before, aligned, after, cg_ref if os.path.exists(cg_ref) else None)
+    rmsd_data = refine.print_rmsd_report(before, aligned, after, cg_ref if os.path.exists(cg_ref) else None,
+                                         chain_lengths)
 
     Z, phi_bins, psi_bins = refine._load_mda_reference()
     rama500 = {}
@@ -197,9 +199,9 @@ def report():
     def assess(pdb):
         if pdb is None:
             return None, None, None
-        return (refine.assess_ramachandran(pdb, Z, phi_bins, psi_bins, rama500.get('general')),
-                refine.assess_ramachandran_gly(pdb, rama500.get('gly')),
-                refine.assess_ramachandran_pro(pdb, rama500.get('pro')))
+        return (refine.assess_ramachandran(pdb, Z, phi_bins, psi_bins, rama500.get('general'), chain_lengths),
+                refine.assess_ramachandran_gly(pdb, rama500.get('gly'), chain_lengths),
+                refine.assess_ramachandran_pro(pdb, rama500.get('pro'), chain_lengths))
 
     dn, rest, al = assess(before), assess(after), assess(aligned)
     for label, idx in [('General', 0), ('GLY', 1), ('PRO', 2)]:
