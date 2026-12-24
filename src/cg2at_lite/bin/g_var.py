@@ -179,6 +179,10 @@ if __name__ == "cg2at_lite.bin.g_var" and 'start_dir' not in locals():
     ref_grp.add_argument('-refine_dphi',
         help='Fixed restraint tolerance in degrees (default: adaptive, 0.3·σ clipped to 5–20°).',
         metavar='DEG', type=float)
+    ref_grp.add_argument('-refine_komega',
+        help='Force constant that keeps the peptide bonds trans (cis where they were built cis) during the '
+             'restrained NVT, kJ/mol/rad² (default: 1000; 0 = off).',
+        metavar='K', type=float, default=1000)
     ref_grp.add_argument('-refine_nvt',
         help='Length of the restrained de novo NVT in 1 fs steps (default: 50000; unrestrained NVT is 5000).',
         metavar='STEPS', type=int, default=50000)
