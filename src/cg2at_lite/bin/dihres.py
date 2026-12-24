@@ -149,7 +149,9 @@ def write_restraints():
 #### one dihedral restraint itp per chain, indexed on the de novo pdb2gmx output
     args = g_var.args
     log = g_var.working_dir+'PROTEIN/dihedral_restraints.log'
-    total = 0
+    total, turned = 0, 'Peptides turned over in the start model: '
+#### a resumed run starts from the model of the first one, where they are turned already
+    earlier = [line for line in open(log) if line.startswith(turned)] if os.path.exists(log) else []
     with open(log, 'w') as log_out, contextlib.redirect_stdout(log_out):
         for chain, data in tdc_chains.items():
             print('\nChain '+str(chain))
@@ -158,7 +160,21 @@ def write_restraints():
                 aa_pdb=g_var.working_dir+'PROTEIN/PROTEIN_de_novo_'+str(chain)+'_gmx.pdb',
                 output_itp=g_var.working_dir+'PROTEIN/PROTEIN_'+str(chain)+'_dihre.itp',
                 k_max=args.refine_kmax, sigma=args.refine_sigma,
-                tdc_low=args.refine_tdc, fixed_dphi=args.refine_dphi)
+                tdc_low=args.refine_tdc, fixed_dphi=args.refine_dphi, k_omega=args.refine_komega)
+#### peptides that the restraints would pull two ways are turned over in the merged protein, before its minimisation
+    itp_files, atoms = [], 0
+    for chain in tdc_chains:
+        itp_files.append((g_var.working_dir+'PROTEIN/PROTEIN_'+str(chain)+'_dihre.itp', atoms))
+        with open(g_var.working_dir+'PROTEIN/PROTEIN_de_novo_'+str(chain)+'_gmx.pdb') as pdb:
+            atoms += sum(line.startswith('ATOM') for line in pdb)
+    if not os.path.exists(g_var.working_dir+'MERGED/merged_cg2at_de_novo.pdb'):
+        peptides = tdg.turn_opposed_peptides(g_var.working_dir+'PROTEIN/PROTEIN_de_novo_merged.pdb', itp_files)
+        if peptides:
+            earlier = [turned+', '.join(peptides)+'\n']
+    if earlier:
+        with open(log, 'a') as log_out:
+            log_out.write('\n'+earlier[0])
+        print(earlier[0].strip()+' (the other way round in most of the trajectory than in the last CG frame)')
     print('Wrote '+str(total)+' backbone dihedral restraints across '+str(len(tdc_chains))+' chains (details: '+log+')')
 
 
@@ -209,9 +225,11 @@ def report():
         refine.print_rama_summary('Restrained — '+label, rest[idx])
         if al[idx]:
             refine.print_rama_summary('Aligned — '+label, al[idx])
+    cis_lines = refine.cis_peptide_lines(before, after, aligned, chain_lengths)
+    print('\n  Cis peptide bonds\n'+'\n'.join(cis_lines))
     refine.write_quality_dat(final+'structure_quality_restrained.dat', dn[0], rest[0], al[0],
                              dn[1], rest[1], al[1], stats_pro_dn=dn[2], stats_pro_rest=rest[2],
-                             stats_pro_al=al[2], rmsd_data=rmsd_data)
+                             stats_pro_al=al[2], rmsd_data=rmsd_data, cis_lines=cis_lines)
     refine.plot_ramachandran(before, after, aligned, final+'ramachandran_restrained.png',
                              Z=Z, phi_bins=phi_bins, psi_bins=psi_bins,
                              rama500_general_data=rama500.get('general'))
