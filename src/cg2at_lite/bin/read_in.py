@@ -309,6 +309,7 @@ def read_in_atomistic(protein: str, chain_lengths: Optional[list] = None) -> tup
                         'res_type': line_sep['residue_name'],
                         'frag_mass': 0,
                         'resid': line_sep['residue_id'],
+                        'chain': line_sep['chain'],
                     }
                     if line_sep['atom_name'] in g_var.res_top[line_sep['residue_name']]['ATOMS']:
                         if line_sep['atom_name'] in g_var.res_top[line_sep['residue_name']]['atom_masses']:
