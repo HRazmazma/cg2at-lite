@@ -434,9 +434,9 @@ cg2at_lite -c cg_lastframe.gro -a reference.pdb \
 How it fits into the pipeline:
 
 1. After the protein is built, the trajectory backbone is split into the same chains as the CG input and TDC is scored per chain (`PROTEIN/TDC_scores.dat`). No dihedrals are taken across chain breaks.
-2. After `pdb2gmx`, a `PROTEIN_<chain>_dihre.itp` is written for each chain, numbered within that chain's molecule. Each `PROTEIN_<chain>.itp` includes it under `#ifdef DIHEDRALPOSRES`, in the same way as the position restraint files.
-3. The merged system is minimised as normal, then the de novo NVT runs with `-DDIHEDRALPOSRES` (alongside the usual CA position restraints) for `-refine_nvt` steps (default 50 ps instead of 5 ps). The aligned (`-a`) output is unaffected.
-4. Ramachandran quality before (minimised) and after (restrained NVT) is reported.
+2. After `pdb2gmx`, a `PROTEIN_<chain>_dihre.itp` is written for each chain, numbered within that chain's molecule. Each `PROTEIN_<chain>.itp` includes it under `#ifdef DIHEDRALPOSRES`, in the same way as the position restraint files. The file also holds every peptide bond trans (cis where it was built cis): where the last CG frame is far from the trajectory average, the φ/ψ restraints alone can turn a peptide bond over to cis. A peptide that ψ and φ of its two residues would pull in opposite directions is turned over in the starting model, before the minimisation (listed in `PROTEIN/dihedral_restraints.log`).
+3. The merged system is minimised as normal, then the de novo NVT runs with `-DDIHEDRALPOSRES` (alongside the usual CA position restraints) for `-refine_nvt` steps (default 50 ps instead of 5 ps). The restraints are not used for the aligned (`-a`) output, which only starts from the same minimised model.
+4. Ramachandran quality before (minimised) and after (restrained NVT) is reported, and the cis peptide bonds are listed.
 
 | Flag | Default | Description |
 |---|---|---|
@@ -445,9 +445,10 @@ How it fits into the pipeline:
 | `-refine_step` / `-refine_b` / `-refine_e` | `10` / `0` / end | Frame stride and time window (ps) |
 | `-refine_kmax` / `-refine_sigma` / `-refine_tdc` | `500` / `30` / `40` | Max force constant (kJ/mol/rad²), decay scale (°), minimum TDC to restrain |
 | `-refine_dphi` | adaptive | Fixed restraint tolerance (°) |
+| `-refine_komega` | `1000` | Force constant that keeps the peptide bonds trans (kJ/mol/rad²); `0` turns this off |
 | `-refine_nvt` | `50000` | Restrained NVT length (1 fs steps) |
 
-`-refine` requires `-o all` or `-o de_novo`. Additional outputs in `FINAL/`: `final_cg2at_de_novo_TDC.pdb` (TDC in the B-factor column), `structure_quality_restrained.dat`, `ramachandran_restrained.png` and `ramachandran_gly_pro_restrained.png`. The `PROTEIN_<chain>_dihre.itp` files are copied to `FINAL/` too, so the restraints can be switched on in later simulations with `define = -DDIHEDRALPOSRES`. Ramachandran contours use the rama500 data of Lovell *et al.* (2003), bundled in `src/cg2at_lite/bin/rama_data/`.
+`-refine` requires `-o all` or `-o de_novo`. Additional outputs in `FINAL/`: `final_cg2at_de_novo_TDC.pdb` (TDC in the B-factor column), `structure_quality_restrained.dat`, `ramachandran_restrained.png` and `ramachandran_gly_pro_restrained.png`. The `PROTEIN_<chain>_dihre.itp` files are copied to `FINAL/` too, so the restraints can be switched on in later simulations with `define = -DDIHEDRALPOSRES`. Use them with `final_cg2at_de_novo` only: the targets are those of the de novo model and would, for example, turn a cis proline of `final_cg2at_aligned` to trans. Ramachandran contours use the rama500 data of Lovell *et al.* (2003), bundled in `src/cg2at_lite/bin/rama_data/`.
 
 The standalone `cg2at_refine` command applies the same restraints as a separate minimisation + NVT to an existing CG2AT output folder (`cg2at_refine -cg2at CG2AT_<timestamp> -tpr cg.tpr -xtc cg_traj.xtc`).
 
