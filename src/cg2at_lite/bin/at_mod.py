@@ -1825,9 +1825,30 @@ def read_in_merged_pdbs(merge, merge_coords, location):
     else:
         raise InputError('cannot find minimised residue: '+location) 
 
+def place_undefined_hydrogens(lines, coords, length=1.1):
+#### pdb2gmx takes the direction of a hydrogen from the heavy atoms around it, and writes nan when they give none. A side
+#### chain is built on the line from its bead to CA, so in SER and CYS the atoms CA, CB and OG or SG are in line, and in VAL
+#### CB can lie on the mean position of CA, CG1 and CG2; to 0.001 A that is now and then exact. Such a hydrogen goes on
+#### the emptiest side of its heavy atom, for the minimisation to settle
+    if np.all(np.isfinite(coords)):
+        return coords
+    k = np.arange(200) + 0.5        #### evenly spread directions (Fibonacci sphere)
+    z, turn = 1 - 2 * k / len(k), np.pi * (1 + 5 ** 0.5) * k
+    directions = np.stack([np.sqrt(1 - z ** 2) * np.cos(turn), np.sqrt(1 - z ** 2) * np.sin(turn), z], axis=1)
+    parent = None
+    for at_val, atom in enumerate(lines):
+        if not gen.is_hydrogen(atom['atom_name']):
+            parent = at_val         #### pdb2gmx lists the hydrogens of a heavy atom straight after it
+        elif parent is not None and not np.all(np.isfinite(coords[at_val])):
+            others = np.array([xyz for x, xyz in enumerate(coords) if x != parent and np.all(np.isfinite(xyz))])
+            places = np.array(coords[parent]) + length * directions
+            coords[at_val] = list(places[np.argmax(cKDTree(others).query(places)[0])])
+    return coords
+
 def check_overlap_chain(chain, input,res_type):
     if not os.path.exists(g_var.working_dir+res_type+'/'+res_type+'_'+input+str(chain)+'_gmx_checked.pdb'):
         lines, coords = read_in_merged_pdbs([], [], res_type+'_'+input+str(chain)+'_gmx.pdb')
+        coords = place_undefined_hydrogens(lines, coords)
         if res_type == 'PROTEIN':
             coords = at_mod_p.correct_amide_h(lines, coords)
 
