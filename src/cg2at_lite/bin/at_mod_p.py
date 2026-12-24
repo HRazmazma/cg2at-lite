@@ -193,7 +193,7 @@ def finalise_novo_atomistic(coord_atomistic, sys_type):
         for res_index, residue_id in enumerate(coord_atomistic[chain]):
             if coord_atomistic[chain][residue_id][next(iter(coord_atomistic[chain][residue_id]))]['res_type'] in g_var.mod_residues+g_var.o_residues:
                 coord_atomistic[chain][residue_id] = at_mod.check_hydrogens(coord_atomistic[chain][residue_id])
-            if sys_type == 'PROTEIN':
+            if sys_type == 'PROTEIN' and not explicit_backbone(g_var.cg_residues['PROTEIN'][residue_id]):
                 if res_index <= len(coord_atomistic[chain])-3:
                     coord_atomistic[chain][residue_id], cross_vector = fix_carbonyl_chiral(residue_id, g_var.cg_residues['PROTEIN'], coord_atomistic[chain][residue_id], False)
                 elif res_index < len(coord_atomistic[chain]) and cross_vector is not None:
@@ -232,6 +232,11 @@ def get_crossvector(cg, residue_id):
                         ca.append(cg[residue_id+con_dir+res_off][g_var.res_top[resname]['CONNECT'][bead]['Con_Bd'][con_val]]['coord'])
                         res_off = con_dir      
     return ca
+
+def explicit_backbone(cg_residue):
+#### the high-resolution Martini 3 protein model has a bead for each of N, CA, C and O, so the carbonyl is already
+#### in place. The cross-vector rule is for models that lack it: it would turn the O out of the peptide plane
+    return {'N', 'CA', 'C', 'O'} <= set(cg_residue)
 
 def get_chiral_carbonyl(at):
     carbonyl = {}
