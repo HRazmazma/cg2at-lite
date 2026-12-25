@@ -216,7 +216,7 @@ CG2AT_<timestamp>/
 │
 └── FINAL/
     ├── <forcefield>.ff/      # Force field directory
-    ├── *.top / *.itp         # Final topology files
+    ├── *.top / *.itp         # Final topology files (FINAL/ can be moved or renamed as a whole)
     ├── final_cg2at_de_novo.pdb/.gro   # De novo output
     ├── final_cg2at_aligned.pdb/.gro   # Aligned output (if applicable)
     ├── script_timings.dat    # Per-stage runtime breakdown
@@ -246,7 +246,7 @@ Each final structure is written as a `.gro` as well as a `.pdb`, with the same c
 
 ### Disulphide Bonds
 
-CG2AT2 searches for disulphide bonds in both the user atomistic structure (S–S < 2.1 Å) and the CG representation (SC1–SC1 < 7 Å, more than 4 residues apart). When a bond is found only in the CG structure it will prompt for confirmation.
+CG2AT2 searches for disulphide bonds in both the user atomistic structure (S–S < 2.3 Å) and the CG representation (SC1–SC1 < 7 Å, more than 4 residues apart). Cysteines within 3 Å in the CG structure are paired first, nearest pair first, also in a CXXC motif. When a bond is found only in the CG structure it will prompt for confirmation.
 
 ```bash
 -silent          # Auto-accept all disulphide suggestions without prompting
@@ -309,7 +309,9 @@ cg2at_lite -c cg.gro -a protein.pdb -group 0,2 1,3
 ```
 
 - `-vv` lists the chains of the supplied structure with the CG chain each one is placed on. A CG chain that is in no group is fitted on its own.
-- Identical chains can be in any order in the supplied structure.
+- Identical chains can be in any order in the supplied structure: they are matched by position. Copies the CG protein does not have are left out. CG2AT2 warns if the chains do not fit the CG system as grouped.
+- Residues can be missing in the supplied structure, also inside a chain: those residues are taken from the CG structure.
+- Of atoms with alternate locations (A, B) the first is used. Hydrogens are not read, so the protonation of histidines (`HSD`, `HSE`, `HSP`, `HID`, `HIE`, `HIP`) is not kept. Check the histidines in the final topology.
 - Chains in contact across the periodic boundary are put side by side. This is skipped with `-box`.
 - The final PDB of a protein with several chains has the chain letters A, B, C, ... in the order of the CG input.
 - **Limitation:** a disulphide bond between two chains cannot be made, because each chain has its own topology. CG2AT2 prints a warning for each one it finds.
@@ -396,12 +398,14 @@ Atoms closer than 0.3 Å will cause minimisation to fail. Increase the cutoff if
 
 ### Resuming a Failed Run
 
-CG2AT2 skips any step for which output files already exist, so a failed run can be resumed after fixing the error simply by re-running the same command with the same `-loc` directory:
+CG2AT2 skips any step for which output files already exist, so a run that was stopped can be resumed simply by re-running the same command with the same `-loc` directory:
 
 ```bash
 -loc CG2AT   # Use a fixed directory name instead of a timestamp
--loc /full/path/CG2AT   # Absolute paths are also accepted
+-loc /full/path/CG2AT   # Absolute paths are also accepted, but no spaces
 ```
+
+Use a new `-loc` directory after changing an input file or an option: steps that are done are not repeated. CG2AT2 stops if an input file, or a `-refine` option after the topology was made, is not that of the earlier run. Going from `-o none` to `-o all` in the same directory is fine.
 
 ---
 

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 
 import sys, os
+import re
 import numpy as np
 import math
 import copy
@@ -81,18 +82,20 @@ def read_initial_cg_pdb(test: bool = False) -> str:
             raise CG2ATError('there is an issue with the residue type: ' + key)
     return box_vec[0]
 
-def input_residue_numbers(cg_input_lines):
-    """Residue numbers of the user's CG file, one per ATOM line of CG_INPUT.pdb, or None.
+def input_residue_numbers(cg_input_lines, supplied=None):
+    """Residue numbers of the user's CG file, or of the supplied file, one per ATOM line of its editconf copy, or None.
 
-    CG_INPUT.pdb is renumbered from 0 by editconf, which hides where martinize2 ended a
-    molecule (it restarts the numbering), e.g. at residues missing from an experimental
-    structure. editconf keeps the atom order, so the numbers are read from the original file.
+    CG_INPUT.pdb and AT_INPUT_n.pdb are renumbered from 0 by editconf, which hides where martinize2 ended a
+    molecule (it restarts the numbering) and residues missing from an experimental structure.
+    editconf keeps the atom order, so the numbers are read from the original file.
     """
-    original = g_var.input_directory + gen.path_leaf(g_var.args.c)[1]
+    original = g_var.input_directory + gen.path_leaf(supplied or g_var.args.c)[1]
     records = [l for l in cg_input_lines if l.startswith(('ATOM  ', 'HETATM'))]
     try:
         with open(original, 'r') as handle:
             lines = handle.read().splitlines()
+        if 'ENDMDL' in [l[:6] for l in lines]:       #### editconf reads the first model only
+            lines = lines[:[l[:6] for l in lines].index('ENDMDL')]
         if original.endswith('.gro'):
             numbers = [int(l[:5]) for l in lines[2:2 + int(lines[1])]]
         elif original.endswith('.pdb'):
@@ -256,6 +259,26 @@ def swap(atom, residue, resid):
 
 ##################################################################  User supplied protein ##############
 
+def first_conformer(pdb_lines, numbers):
+    """The ATOM lines of a supplied structure without its second and further alternate locations, and their residue numbers.
+
+    Crystal structures can hold two or more positions of the same atoms (A or B in column 17). All of them were read as
+    atoms of one residue. The first that a residue has is kept.
+    """
+    lines = [line for line in pdb_lines if line.startswith('ATOM ')]
+    numbers = numbers or [line[22:26] for line in lines]
+    kept, kept_numbers, residue, first = [], [], None, ' '
+    for line, number in zip(lines, numbers):
+        if residue != (line[21], number):
+            residue, first = (line[21], number), ' '
+        if line[16] != ' ':
+            first = line[16] if first == ' ' else first
+            if line[16] != first:
+                continue
+        kept.append(line[:16]+' '+line[17:])
+        kept_numbers.append(number)
+    return kept, kept_numbers
+
 def read_in_atomistic(protein: str, chain_lengths: Optional[list] = None) -> tuple:
     """Read an atomistic PDB into a nested residue/atom dictionary.
 
@@ -276,7 +299,13 @@ def read_in_atomistic(protein: str, chain_lengths: Optional[list] = None) -> tup
     C_ter: Optional[list] = None
     C_resid = None
     with open(protein, 'r') as pdb_input:
-        pdb_lines_atoms = filter_input(pdb_input.readlines(), False)
+        pdb_lines_raw = pdb_input.readlines()
+        numbers = None
+        supplied = re.fullmatch(r'AT_INPUT_(\d+)\.pdb', os.path.basename(protein))
+        if supplied:
+            pdb_lines_raw, numbers = first_conformer(pdb_lines_raw,
+                                                     input_residue_numbers(pdb_lines_raw, g_var.args.a[int(supplied[1])]))
+        pdb_lines_atoms = filter_input(pdb_lines_raw, False)
         atomistic_protein_input[chain_count] = {}
         for line_nr, line_sep in enumerate(pdb_lines_atoms):
             if line_sep['residue_name'] in g_var.alt_res_name:
@@ -329,6 +358,8 @@ def read_in_atomistic(protein: str, chain_lengths: Optional[list] = None) -> tup
                         'resid': line_sep['residue_id'],
                         'chain': line_sep['chain'],
                     }
+                    if numbers:          #### the residue number in the supplied file
+                        atomistic_protein_input[chain_count][line_sep['residue_id']][line_sep['atom_number']]['number'] = int(numbers[line_nr])
                     if line_sep['atom_name'] in g_var.res_top[line_sep['residue_name']]['ATOMS']:
                         if line_sep['atom_name'] in g_var.res_top[line_sep['residue_name']]['atom_masses']:
                             atomistic_protein_input[chain_count][line_sep['residue_id']][line_sep['atom_number']]['frag_mass'] = (
@@ -339,6 +370,8 @@ def read_in_atomistic(protein: str, chain_lengths: Optional[list] = None) -> tup
         if found != list(chain_lengths):
             raise InputError('residues per chain in ' + protein + ' (' + str(sum(found)) + ' in all) do not match the CG '
                              'chains: ' + str(list(chain_lengths)))
+    if supplied and not any(atomistic_protein_input.values()):
+        raise InputError('no protein residues found in '+g_var.args.a[int(supplied[1])])
     return atomistic_protein_input, chain_count + 1
 
 def duplicate_chain(test=False):

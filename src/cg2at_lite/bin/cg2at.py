@@ -181,10 +181,14 @@ def _run() -> None:
     for file_name in os.listdir(g_var.merged_directory):
         if not any(f in file_name for f in [
                 'steered_posre.itp', 'low_posre.itp', 'mid_posre.itp', 'high_posre.itp']):
-            if file_name.endswith('.itp') or file_name.endswith('final.top'):
+            if file_name.endswith('.itp'):
                 gen.file_copy_and_check(
                     g_var.merged_directory + file_name, g_var.final_dir + file_name
                 )
+            elif file_name.endswith('final.top') and not os.path.exists(g_var.final_dir + file_name):
+                # the force field is in FINAL: its topology names it from there, so that FINAL can be moved or renamed
+                with open(g_var.merged_directory + file_name) as merged, open(g_var.final_dir + file_name, 'w') as final:
+                    final.write(merged.read().replace('#include "../FINAL/', '#include "'))
 
     if not os.path.exists(g_var.merged_directory + 'merged_cg2at_de_novo.pdb'):
         at_mod.merge_system_pdbs('_de_novo')
