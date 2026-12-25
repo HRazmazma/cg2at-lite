@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 
 import os, sys
+import filecmp
 import shlex
 import re
 import numpy as np
 import subprocess 
-from shutil import rmtree
+from shutil import copyfile, rmtree
 from scipy.spatial import cKDTree
 import time
 from cg2at_lite.bin import gen, g_var, at_mod, read_in, at_mod_p
@@ -14,12 +15,27 @@ from cg2at_lite.bin.exceptions import CG2ATError, InputError, TopologyError, Gro
 terminal_PTMs = ['CYST', 'GLYM']
 
 
+#### copies an input file to INPUT. In a folder of an earlier run, the copy, or what was made from it, is what every step
+#### reads: another file would be ignored without a word. Two input files of the same name would share one copy
+def copy_input(file_in, made=None):
+    copied = g_var.input_directory+gen.path_leaf(file_in)[1]
+    if os.path.exists(copied):
+        if not filecmp.cmp(file_in, copied, shallow=False):
+            raise InputError(file_in+' is not the file of that name in '+g_var.input_directory+'\nGive all input files different names, '
+                             'and use a new folder (-loc) after changing one')
+    elif made and os.path.exists(g_var.input_directory+made):
+        raise InputError(g_var.working_dir+' was made from another input file than '+file_in+'. Use a new folder (-loc)')
+    gen.file_copy_and_check(file_in, copied)
+
 #### collects input structures and creates initial folders
 def collect_input():
     if os.path.exists(g_var.args.c):
         print('You have selected the following coarse-grained input file: ', g_var.args.c)
     else:
         raise InputError('Cannot find CG input file: '+g_var.args.c)
+    if any(letter.isspace() for letter in g_var.working_dir):
+        raise InputError('the path of the output folder has a space in it, which the GROMACS commands cannot take: '+g_var.working_dir+
+                         '\nRun CG2AT in, or give -loc, a folder without spaces')
     gen.mkdir_directory(g_var.working_dir)
     gen.mkdir_directory(g_var.final_dir)
     gen.mkdir_directory(g_var.input_directory)
@@ -32,7 +48,7 @@ def collect_input():
                 print( file_name )
             else:
                 raise InputError('cannot find atomistic input file: '+file_name)
-            gen.file_copy_and_check(file_name, g_var.input_directory+gen.path_leaf(file_name)[1])
+            copy_input(file_name, 'AT_INPUT_'+str(file_num)+'.pdb')
             os.chdir(g_var.input_directory)
             gromacs([g_var.args.gmx+' editconf -f '+gen.path_leaf(file_name)[1]+' -resnr 0 -o '+g_var.input_directory+'AT_INPUT_'+str(file_num)+'.pdb', g_var.input_directory+'AT_INPUT_'+str(file_num)+'.pdb'])
             if not os.path.exists(g_var.input_directory+'AT_INPUT_'+str(file_num)+'.pdb'):
@@ -44,16 +60,19 @@ def collect_input():
     if g_var.args.pgl is not None:
         if not os.path.exists(g_var.args.pgl):
             raise InputError('Cannot find the PG layer topology: '+g_var.args.pgl)
-        gen.file_copy_and_check(g_var.args.pgl, g_var.input_directory+gen.path_leaf(g_var.args.pgl)[1])
+        copy_input(g_var.args.pgl)
 #### a topol.top is read with the files it includes, which are copied alongside
         if g_var.args.pgl.endswith('.top'):
+            copied = set()
             with open(g_var.args.pgl) as top:
                 for line in top:
                     if line.strip().startswith('#include') and '"' in line:
                         include = os.path.join(os.path.dirname(os.path.abspath(g_var.args.pgl)), line.split('"')[1])
-                        if os.path.exists(include) and not os.path.isabs(line.split('"')[1]):
-                            gen.file_copy_and_check(include, g_var.input_directory+gen.path_leaf(include)[1])
-    gen.file_copy_and_check(g_var.args.c, g_var.input_directory+gen.path_leaf(g_var.args.c)[1])
+                        name = gen.path_leaf(include)[1]
+                        if os.path.exists(include) and not os.path.isabs(line.split('"')[1]) and name not in copied:
+                            copy_input(include)
+                            copied.add(name)
+    copy_input(g_var.args.c, 'CG_INPUT.pdb')
     os.chdir(g_var.input_directory)
     if not hasattr(g_var, 'gmx_version'):
         gromacs([g_var.args.gmx+' -version', 'version.txt'])
@@ -1135,6 +1154,16 @@ def write_merged_topol():
         topol_write.write('\n#ifdef DISRES\n#include \"PROTEIN_disres.itp\"\n#endif')
 
 
+#### FINAL/<name>.pdb and .gro from the structure that a run ended with. They replace those of an earlier run in the same
+#### folder (-o none before the full conversion)
+def write_final(structure, name):
+    final_pdb = g_var.final_dir+name+'.pdb'
+    if os.path.exists(structure):
+        copyfile(structure, final_pdb)
+        if os.path.exists(g_var.final_dir+name+'.gro'):
+            os.remove(g_var.final_dir+name+'.gro')
+    write_final_gro(final_pdb)
+
 def write_final_gro(final_pdb):
 #### the final structure as a .gro beside final_pdb (FINAL/final_cg2at_*.gro). GROMACS writes residue names of at most
 #### four characters to a PDB file (TOCL2 becomes TOCL); a .gro holds five, and trjconv takes the names from the run
@@ -1323,8 +1352,7 @@ def run_nvt(input_file):
         print('\nNVT with a '+str(timestep*1000)+' fs timestep failed; retrying at half the timestep')
     gen.file_copy_and_check(deffnm+'.pdb', 'merged_cg2at_de_novo_nvt.pdb')
     require_output('merged_cg2at_de_novo_nvt.pdb', 'NVT of the de novo system', deffnm+'.log')
-    gen.file_copy_and_check('merged_cg2at_de_novo_nvt.pdb', g_var.final_dir+'final_cg2at_de_novo.pdb')    
-    write_final_gro(g_var.final_dir+'final_cg2at_de_novo.pdb')
+    write_final('merged_cg2at_de_novo_nvt.pdb', 'final_cg2at_de_novo')
     print('Completed NVT, please find final de_novo system: \n'+g_var.final_dir+'final_cg2at_de_novo.pdb (and .gro)')
 
 def create_aligned():
@@ -1344,13 +1372,11 @@ def create_aligned():
 
     final_file = run_steer(steer, g_var.merged_directory+'checked_ringed_lipid_de_novo')
     if final_file:
-        gen.file_copy_and_check(final_file, g_var.final_dir+'final_cg2at_aligned.pdb') ## copy to final folder
-        write_final_gro(g_var.final_dir+'final_cg2at_aligned.pdb')
+        write_final(final_file, 'final_cg2at_aligned')
     else:
         final_file = run_steer(['very_low', 'low', 'mid', 'high', 'very_high', 'ultra'], g_var.merged_directory+'checked_ringed_lipid_de_novo')
         print('Completed alignment, please find final aligned system: \n'+g_var.final_dir+'final_cg2at_aligned.pdb (and .gro)')
-        gen.file_copy_and_check(final_file, g_var.final_dir+'final_cg2at_aligned.pdb') ## copy to final folder
-        write_final_gro(g_var.final_dir+'final_cg2at_aligned.pdb')
+        write_final(final_file, 'final_cg2at_aligned')
 
 def print_rmsd(rmsd):
     print('\n{0:^25}{1:^10}'.format('chain','RMSD ('+chr(197)+')'))

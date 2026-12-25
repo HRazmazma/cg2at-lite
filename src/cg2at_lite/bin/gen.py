@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 
 import os, sys
+import ast
 import numpy as np
 import math
 import multiprocessing as mp
@@ -252,7 +253,45 @@ def folder_copy_and_check(folder_in: str, folder_out: str) -> None:
     if not os.path.exists(folder_out):
         copytree(folder_in, folder_out)
 
+def changed_options():
+    """Options with another value than in the run that this folder is from (INPUT/script_inputs.dat), if any. Of files the
+    names are compared: the folder can have been moved, or a path be written differently."""
+    if not os.path.exists(g_var.input_directory+'script_inputs.dat'):
+        return []
+    recorded = {}
+    with open(g_var.input_directory+'script_inputs.dat') as scr_input:
+        for line in scr_input:
+            for var in g_var.opt:
+                if var != 'input' and line.startswith('{0:9}'.format(var)):
+                    recorded[var] = line.rstrip('\n')[max(9, len(var)):].strip()
+    def same(var, before):
+        now = str(g_var.opt[var]).strip()
+        if var in ['a', 'pgl', 'refine', 'refine_top'] and 'None' not in [now, before]:
+            files = [ast.literal_eval(value) if var == 'a' else [value] for value in (now, before)]
+            if [path_leaf(name)[1] for name in files[0]] != [path_leaf(name)[1] for name in files[1]]:
+                return False
+            #### a trajectory of the same name can be of another run; the other input files are compared in copy_input
+            sizes = [os.path.getsize(os.path.join(g_var.start_dir, name)) for name in (now, before)
+                     if var.startswith('refine') and os.path.exists(os.path.join(g_var.start_dir, name))]
+            return len(set(sizes)) < 2
+        try:
+            return float(now) == float(before)
+        except ValueError:
+            return now == before
+    changed = [var for var in recorded if not same(var, recorded[var])]
+    if g_var.opt['refine'] is None and 'refine' not in changed:      #### without -refine the other -refine options do nothing
+        changed = [var for var in changed if not var.startswith('refine')]
+    return changed
+
 def flags_used():
+    #### the options that an earlier run in this folder has used, if it got to the file that is made with them
+    made = {'refine': ['MERGED/topol_final.top', 'PROTEIN/PROTEIN_de_novo_0.itp'], 'pgl': ['PGL/PGL.itp'],
+            'a': ['PROTEIN/PROTEIN_de_novo_merged.pdb']}
+    changed = [var for var in changed_options() if g_var.opt[var] is not None or var.startswith('refine')]
+    used = [var for var in changed if any(os.path.exists(g_var.working_dir+name) for name in made.get(var.split('_')[0], []))]
+    if used:
+        raise InputError('the conversion in '+g_var.working_dir+' was made with other options (-'+', -'.join(used)+'). Steps that '
+                         'are done are not repeated, so the new values would not be used. Use a new folder (-loc)')
     print('\nAll variables supplied have been saved in : \n'+g_var.input_directory+'script_inputs.dat')
     os.chdir(g_var.input_directory)
     with open('script_inputs.dat', 'w') as scr_input:
@@ -1090,7 +1129,7 @@ def print_script_timings():
     to_print.append('{0:47}{1}'.format('Build non protein system: ',fix_time(g_var.tc['n_p_t'],g_var.tc['f_o_t'])))
     to_print.append('{0:47}{1}'.format('Merge and minimise de novo: ',fix_time(g_var.tc['m_t'],g_var.tc['n_p_t'])))
     to_print.append('{0:47}{1}'.format('NVT on de novo: ',fix_time(g_var.tc['eq_t'],g_var.tc['m_t'])))
-    if g_var.args.o in ['all', 'align'] and g_var.user_at_input:
+    if 'a_e' in g_var.tc:
         to_print.append('{0:47}{1}'.format('Creating aligned system: ',fix_time(g_var.tc['a_e'],g_var.tc['a_s'])))
     to_print.append('{:-<69}'.format(''))
     to_print.append('{0:47}{1}'.format('Total run time: ',fix_time(g_var.tc['f_t'],g_var.tc['i_t'])))
