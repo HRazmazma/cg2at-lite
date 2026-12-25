@@ -152,26 +152,31 @@ def gather_protein_chains(coord_atomistic):
 #### 
 
 def input_sulphurs(chain, index):
-    """Coordinates of the sulphur of residue `index` of a CG chain in every atomistic input chain that holds it, found
-    by the sequence around it (at least 5 residues). Input chains keep their own coordinates until align_user_chains."""
+    """The sulphur of residue `index` of a CG chain in every atomistic input chain that holds it, found by the sequence
+    around it (at least 5 residues), as (input chain, coordinate). Input chains keep their own coordinates until
+    align_user_chains."""
     found = []
     for raw, residues in g_var.atomistic_protein_input_raw.items():
         matcher = difflib.SequenceMatcher(None, g_var.seq_cg['PROTEIN'][chain], g_var.seq_at['PROTEIN'][raw], autojunk=False)
         for cg_start, at_start, size in matcher.get_matching_blocks():
             if size >= 5 and cg_start <= index < cg_start + size:
                 residue = list(residues.values())[at_start + index - cg_start]
-                found += [atom['coord'] for atom in residue.values() if atom['res_type'] == 'CYS' and atom['atom'].upper() == 'SG']
+                found += [(raw, atom['coord']) for atom in residue.values()
+                          if atom['res_type'] == 'CYS' and atom['atom'].upper() == 'SG']
     return found
 
 def disulphide_in_input(chain, res_1, res_2):
     """Whether two cysteines of a CG chain are bonded in the atomistic input (sulphurs within 2.3 A in any copy, as for
-    the matched chains); None if there is no input or it does not hold both."""
+    the matched chains); None if there is no input or no copy of the chain holds both."""
     if not g_var.user_at_input or not g_var.atomistic_protein_input_raw:
         return None
-    first, second = input_sulphurs(chain, int(res_1)), input_sulphurs(chain, int(res_2))
-    if not first or not second:
-        return None
-    return bool(min(np.linalg.norm(a - b) for a in first for b in second) <= 2.3)
+    #### the sulphurs of two copies of the chain can be anywhere, also close to each other between two chains. Parts of one
+    #### supplied chain are one copy, and so are parts on the same CG chain
+    supplied, on_cg = supplied_chain_ids(), g_var.cg_chain_group
+    distances = [np.linalg.norm(a - b) for part_1, a in input_sulphurs(chain, int(res_1))
+                 for part_2, b in input_sulphurs(chain, int(res_2))
+                 if supplied[part_1] == supplied[part_2] or (part_1 in on_cg and on_cg[part_1] == on_cg.get(part_2))]
+    return bool(min(distances) <= 2.3) if distances else None
 
 def ask_if_disulphide(chain, res_1, res_2):
     bonded = disulphide_in_input(chain, res_1, res_2)
@@ -235,13 +240,27 @@ def find_disulphide_bonds_de_novo():
                             if 'S' in g_var.coord_atomistic[chain][resid][atom]['atom'].upper():
                                 cys_resid.append(resid_corrected)
                                 cysteines.append(g_var.coord_atomistic[chain][resid][atom]['coord'])
+            #### a bond in the CG model: SC1 beads 2.4 A apart. Taken first, nearest pair first, as a third cysteine
+            #### within -cys (7 A by default) hides it from the search below. A CXXC motif has a bond too
+            declined = []
+            if len(cys_resid)>=2:
+                bonded = set()
+                for a, b in sorted(cKDTree(cysteines).query_pairs(min(3, g_var.args.cys)), key=lambda pair: np.linalg.norm(cysteines[pair[0]]-cysteines[pair[1]])):
+                    if abs(cys_resid[a]-cys_resid[b]) > 2 and not bonded & {a, b}:
+                        if g_var.args.silent or ask_if_disulphide(chain, cys_resid[a], cys_resid[b]):
+                            g_var.user_cys_bond[chain].append([cys_resid[a], cys_resid[b]])
+                            bonded |= {a, b}
+                        else:
+                            declined.append([cys_resid[a], cys_resid[b]])
+                cys_resid = [resid for i, resid in enumerate(cys_resid) if i not in bonded]
+                cysteines = [xyz for i, xyz in enumerate(cysteines) if i not in bonded]
             if len(cys_resid)>=2:
                 tree = cKDTree(cysteines)
                 done_query=[]
                 for cys_index, cys in enumerate(cysteines):
                     query = tree.query_ball_point(cys, r=g_var.args.cys)
                     if len(query) == 2 and query not in done_query:
-                        if cys_resid[query[1]] - cys_resid[query[0]] > 4:
+                        if cys_resid[query[1]] - cys_resid[query[0]] > 4 and [cys_resid[query[0]], cys_resid[query[1]]] not in declined:
                             disul = True if g_var.args.silent else ask_if_disulphide(chain, cys_resid[query[0]],cys_resid[query[1]])
                             if disul:
                                 g_var.user_cys_bond[chain].append([cys_resid[query[0]],cys_resid[query[1]]])
