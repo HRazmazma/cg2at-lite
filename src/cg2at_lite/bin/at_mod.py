@@ -1460,6 +1460,7 @@ def correct_group_chirality(residue, resname, frag_template, groups, scale=1.0, 
 ### linked residue connectivity start
 
 BONDED_BB_MAX = 4.5  # A; bonded Martini backbone beads stay below this, unbonded ones repel beyond it
+BONDED_CN_MAX = 3.0  # A; likewise for the C and N beads of the high-resolution protein model (bonded: 1.7 at most)
 
 
 def cg_chain_break(residue_number, con_resid, xyz_cur, xyz_con):
@@ -1494,7 +1495,9 @@ def BB_connectivity(at_connections,cg_connections, cg_residues, at_residues, res
             xyz_cur = cg_residues[residue_number][BB_bead]['coord']
             if g_var.res_top[resname]['CONNECT'][BB_bead]['Con_Bd'][con] in cg_residues[con_resid]:
                 xyz_con = cg_residues[con_resid][g_var.res_top[resname]['CONNECT'][BB_bead]['Con_Bd'][con]]['coord']
-                if gen.calculate_distance(xyz_con, xyz_cur) < 6 and not cg_chain_break(residue_number, con_resid, xyz_cur, xyz_con):
+#### chains merged into one CG molecule are numbered straight on, so there only the distance shows where one ends
+                bonded = BONDED_CN_MAX if at_mod_p.explicit_backbone(cg_residues[residue_number]) else 6
+                if gen.calculate_distance(xyz_con, xyz_cur) < bonded and not cg_chain_break(residue_number, con_resid, xyz_cur, xyz_con):
                     cg_connections.append(xyz_con)
                     at_connections.append(at_residues[con_atoms[con]]['coord'])
                 else:
@@ -1825,9 +1828,30 @@ def read_in_merged_pdbs(merge, merge_coords, location):
     else:
         raise InputError('cannot find minimised residue: '+location) 
 
+def place_undefined_hydrogens(lines, coords, length=1.1):
+#### pdb2gmx takes the direction of a hydrogen from the heavy atoms around it, and writes nan when they give none. A side
+#### chain is built on the line from its bead to CA, so in SER and CYS the atoms CA, CB and OG or SG are in line, and in VAL
+#### CB can lie on the mean position of CA, CG1 and CG2; to 0.001 A that is now and then exact. Such a hydrogen goes on
+#### the emptiest side of its heavy atom, for the minimisation to settle
+    if np.all(np.isfinite(coords)):
+        return coords
+    k = np.arange(200) + 0.5        #### evenly spread directions (Fibonacci sphere)
+    z, turn = 1 - 2 * k / len(k), np.pi * (1 + 5 ** 0.5) * k
+    directions = np.stack([np.sqrt(1 - z ** 2) * np.cos(turn), np.sqrt(1 - z ** 2) * np.sin(turn), z], axis=1)
+    parent = None
+    for at_val, atom in enumerate(lines):
+        if not gen.is_hydrogen(atom['atom_name']):
+            parent = at_val         #### pdb2gmx lists the hydrogens of a heavy atom straight after it
+        elif parent is not None and not np.all(np.isfinite(coords[at_val])):
+            others = np.array([xyz for x, xyz in enumerate(coords) if x != parent and np.all(np.isfinite(xyz))])
+            places = np.array(coords[parent]) + length * directions
+            coords[at_val] = list(places[np.argmax(cKDTree(others).query(places)[0])])
+    return coords
+
 def check_overlap_chain(chain, input,res_type):
     if not os.path.exists(g_var.working_dir+res_type+'/'+res_type+'_'+input+str(chain)+'_gmx_checked.pdb'):
         lines, coords = read_in_merged_pdbs([], [], res_type+'_'+input+str(chain)+'_gmx.pdb')
+        coords = place_undefined_hydrogens(lines, coords)
         if res_type == 'PROTEIN':
             coords = at_mod_p.correct_amide_h(lines, coords)
 
