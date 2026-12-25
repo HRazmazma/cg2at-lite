@@ -1231,7 +1231,8 @@ def print_sequnce_info_header(rep_val, rep, to_print, counter, index):
         parts = sorted(number for number, chain in g_var.cg_chain_group.items() if chain == chain_cg)
         ranges = [[int(end) for end in part.split(':')] for part in g_var.atomistic_protein_input_aligned[chain_cg]]
         start, end = ranges[parts.index(index)]
-        rep[index] = ['-']*start+rep[index]+['-']*(max(last for _, last in ranges)-end)
+    #### a copy, as rep is the sequence that the chains were matched with
+        rep = {**rep, index: ['-']*start+rep[index]+['-']*(max(last for _, last in ranges)-end)}
     return rep, to_print, counter
 
 

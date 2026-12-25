@@ -13,12 +13,16 @@ No GROMACS needed.
 Run from the repository root with:  python -m unittest discover tests
 """
 
+import contextlib
 import copy
+import io
 import os
 import shutil
 import sys
 import tempfile
+import time
 import unittest
+from unittest import mock
 
 import numpy as np
 
@@ -116,10 +120,13 @@ class Multimer(unittest.TestCase):
 
 class TestFitting(Multimer):
 
-    def place(self, cg_chains, supplied, group, ids=None):
-        """largest distance of a CA of the fitted structure from the CG one, per CG chain with a supplied structure"""
+    def place(self, cg_chains, supplied, group, ids=None, first=None):
+        """largest distance of a CA of the fitted structure from the CG one, per CG chain with a supplied structure.
+        first: where in SEQUENCE each CG chain starts, if not all at 0"""
         g_var, at_mod_p = self.g_var, self.at_mod_p
         built = {c: dict(enumerate(residues.values())) for c, residues in self.cg(cg_chains).items()}
+        for c, start in enumerate(first or []):
+            g_var.seq_cg['PROTEIN'][c] = list(SEQUENCE[start:start+len(cg_chains[c])])
         #### the CG backbone is the centre of mass of the backbone, so that a perfect fit is one of 0 A
         for c, residues in enumerate(cg_chains):
             g_var.backbone_coords[c] = [np.append(np.average(list(r.values()), axis=0, weights=list(MASS.values())), 1)
@@ -152,6 +159,65 @@ class TestFitting(Multimer):
                 with self.subTest(order=order, group=group):
                     self.assertLess(max(self.place(target, supplied, group).values()), 0.01)
 
+    def test_copies_of_another_length_in_another_order(self):
+        # only chains of the same length were compared: 23 A off
+        whole = tetramer()
+        target = [chain[:length] for chain, length in zip(whole, (12, 10, 12, 11))]
+        supplied = {c: self.moved(whole)[o][:10] for c, o in enumerate([1, 0, 3, 2])}
+        self.assertLess(max(self.place(target, supplied, 'all').values()), 0.01)
+
+    def test_more_copies_than_the_cg_has(self):
+        # two dimers of a crystal, listed A, A', B, B': the chains of one dimer are used
+        dimer = tetramer()[:2]
+        far = [[{n: xyz + [0, 0, 80] for n, xyz in r.items()} for r in chain] for chain in dimer]
+        off = self.place(dimer, dict(enumerate(self.moved([dimer[0], far[0], dimer[1], far[1]]))), 'all')
+        self.assertLess(max(off.values()), 0.01)
+        self.assertIn(self.g_var.cg_chain_group, ({0: 0, 2: 1}, {1: 0, 3: 1}))
+        # chains that do not fit as a whole
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            self.place(dimer, dict(enumerate(self.moved([dimer[0], far[1]]))), 'all')
+        self.assertIn('does not fit the CG system as grouped', out.getvalue())
+
+    def test_the_copy_that_fits_is_used(self):
+        # a CG of one or two chains, and a crystal structure with more copies, which lack other residues
+        whole = [[{n: xyz + [0, 0, 40 * c] for n, xyz in r.items()} for r in chain] for c, chain in enumerate(tetramer())]
+        moved = self.moved(whole)
+        part = lambda c, a, b: {r: moved[c][r] for r in range(a, b)}
+        cases = {'an incomplete copy first': ([whole[1]], None, [(0, 0, 4), (0, 5, 8), (1, 0, 12)], {2: 0}),
+                 'CG divided at the gaps of the second copy': ([whole[1][:6], whole[1][7:]], [0, 7],
+                                                                [(0, 0, 3), (0, 4, 10), (1, 0, 6), (1, 7, 12)], {2: 0, 3: 1}),
+                 'a piece of another copy that fits in a gap': ([whole[0]], None, [(0, 0, 4), (0, 8, 12), (1, 0, 3), (1, 4, 8)], {0: 0, 1: 0}),
+                 'the pair that fits is shorter': ([whole[0], whole[2]], None, [(0, 0, 12), (1, 0, 12), (2, 0, 11), (3, 0, 11)], {0: 0, 2: 1})}
+        for name, (target, first, parts, expected) in cases.items():
+            for group in (None, 'all'):
+                if group is None and 'pair' in name:
+                    continue
+                with self.subTest(case=name, group=group):
+                    off = self.place(target, {i: part(*p) for i, p in enumerate(parts)}, group, [str(p[0]) for p in parts], first)
+                    self.assertEqual(self.g_var.cg_chain_group, expected)
+                    self.assertLess(max(off.values()), 0.3)
+
+    def test_different_chains_that_do_not_fit_as_grouped(self):
+        # each chain has only one place, and they are supplied in another arrangement
+        target = [tetramer()[0], tetramer()[1][:8]]
+        apart = [target[0], [{n: xyz + [0, 0, 60] for n, xyz in r.items()} for r in target[1]]]
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            self.place(target, dict(enumerate(self.moved(apart))), 'all')
+        self.assertIn('does not fit the CG system as grouped', out.getvalue())
+
+    def test_many_more_copies_than_the_cg_has(self):
+        # took minutes: every part of an extra copy tried to move all others
+        chain = monomer()
+        copies = [[{n: xyz + [30*c, 0, 0] for n, xyz in r.items()} for r in chain] for c in range(24)]
+        ends = ((0, 3), (4, 5), (6, 9), (10, 12))
+        supplied = {i: {r: copies[c][r] for r in range(a, b)} for i, (c, (a, b)) in enumerate((c, e) for c in range(24) for e in ends)}
+        ids = [str(c) for c in range(24) for _ in ends]
+        start = time.time()
+        for group in (None, 'all'):
+            off = self.place(copies[12:], supplied, group, ids)
+            self.assertLess(max(off.values()), 0.01)
+        self.assertLess(time.time() - start, 30)
+
     def test_groups_name_the_cg_chains(self):
         # two dimers of CG chains 0+1 and 2+3, each turned on its own, listed as 0, 2, 1, 3
         target = tetramer()
@@ -183,6 +249,55 @@ class TestFitting(Multimer):
                 self.assertEqual(self.g_var.cg_chain_group, {0: 0, 1: 1, 2: 1, 3: 2, 4: 3})
                 self.assertLess(max(off.values()), 1e-6 if group is None else 0.2)
 
+    def test_parts_go_to_the_copy_they_come_from(self):
+        # every part fits in every copy of the chain by its sequence; {part: (copy, first and last residue)}
+        halves = [(c, *ends) for c in range(4) for ends in ((0, 5), (7, 12))]
+        layouts = {'cut chains, a letter each': (halves, 'AaBbCcDd'),
+                   'first halves, then second halves': (halves[::2] + halves[1::2], 'ABCDabcd'),
+                   'another order': ([halves[i] for i in (5, 0, 6, 3, 2, 7, 4, 1)], 'abcdefgh'),
+                   'chains with a gap, no letters': (halves, ' ' * 8),
+                   'one letter for all': ([(c, 0, 12) for c in (2, 0, 3, 1)], 'AAAA'),
+                   'a gap in one chain, one letter': (halves[:2] + [(c, 0, 12) for c in (1, 2, 3)], 'AAAAA'),
+                   'one chain without its first half': ([(0, 7, 12), (1, 0, 12), (2, 0, 5), (2, 7, 12), (3, 0, 12)], 'ABCCD'),
+                   'one chain not supplied': (halves[2:], 'BBCCDD')}
+        whole, apart = tetramer(), [chain[a:b] for chain in tetramer() for a, b in ((0, 5), (7, 12))]
+        for target in (whole, apart):
+            moved = self.moved(whole)
+            for name, (parts, letters) in layouts.items():
+                if target is apart and any(b - a > 5 for _, a, b in parts):
+                    continue
+                supplied = {i: {r: moved[c][r] for r in range(a, b)} for i, (c, a, b) in enumerate(parts)}
+                for group in (None, 'all'):
+                    with self.subTest(layout=name, group=group, cg_chains=len(target)):
+                        off = self.place(target, supplied, group, letters, None if target is whole else [0, 7]*4)
+                        self.assertEqual(len(self.g_var.cg_chain_group), len(parts))
+                        self.assertLess(max(off.values()), 0.01)
+
+    def test_residue_numbers_that_run_on_through_all_chains(self):
+        # a .gro file without chain letters, renumbered from the first residue to the last
+        target = tetramer()
+        moved = self.moved(target)
+        supplied = {i: {r: moved[c][r] for r in range(a, b)} for i, (c, a, b) in
+                    enumerate([(0, 0, 5), (0, 7, 12), (1, 0, 12), (2, 0, 5), (2, 7, 12), (3, 0, 12)])}
+        with mock.patch.object(self.at_mod_p, 'divide_input_as_cg') as divide:
+            def renumber(_):
+                for i, residue in enumerate(r for part in self.g_var.atomistic_protein_input_raw.values() for r in part.values()):
+                    for atom in residue.values():
+                        atom['number'] = i
+            divide.side_effect = renumber
+            off = self.place(target, supplied, None)
+        self.assertEqual(self.g_var.cg_chain_group, {0: 0, 1: 0, 2: 1, 3: 2, 4: 2, 5: 3})
+        self.assertLess(max(off.values()), 0.01)
+
+    def test_a_part_moves_for_a_chain_that_fits_nowhere_else(self):
+        # both halves of a cut chain are put on the first CG chain, the only one that the whole chain after them fits in
+        whole = tetramer()[:2]
+        target = [whole[0], whole[1][:5], whole[1][7:]]
+        moved = self.moved(whole)
+        off = self.place(target, {0: moved[1][:5], 1: {r: moved[1][r] for r in range(7, 12)}, 2: moved[0]}, None, 'BBA', [0, 0, 7])
+        self.assertEqual(self.g_var.cg_chain_group, {0: 1, 1: 2, 2: 0})
+        self.assertLess(max(off.values()), 0.01)
+
     def test_a_shorter_chain_leaves_the_longer_ones_free(self):
         # two chains of 12 residues and one of 11, in another order: 0 fits in all, but belongs on 1
         target = tetramer()[:3]
@@ -201,7 +316,7 @@ class TestFitting(Multimer):
     def test_sequence_overview_with_gaps(self):
         from cg2at_lite.bin import gen
         whole = self.moved(tetramer())
-        supplied = {0: whole[0][:5], 1: {r: whole[0][r] for r in range(7, 12)}, 2: whole[1], 3: whole[2], 4: whole[3], 5: whole[3]}
+        supplied = {0: whole[0][:5], 1: {r: whole[0][r] for r in range(7, 12)}, 2: whole[1], 3: whole[2], 4: whole[3], 5: whole[3][:4]}
         self.place(tetramer(), supplied, None)
         self.g_var.user_at_input = True
         text = gen.print_sequence_info('PROTEIN')

@@ -4,9 +4,7 @@ import os, sys
 import heapq
 import difflib
 import numpy as np
-from scipy.optimize import linear_sum_assignment
 from scipy.spatial import cKDTree
-import copy
 from cg2at_lite.bin import gen, g_var, at_mod, read_in
 from cg2at_lite.bin.exceptions import CG2ATError, InputError, TopologyError
 
@@ -414,11 +412,8 @@ def check_sequence():
                 break
 
 def find_sequence(part, whole):
-    """index of part in whole as an unbroken run, or None"""
-    for start in range(len(whole) - len(part) + 1):
-        if whole[start:start + len(part)] == part:
-            return start
-    return None
+    """every index of part in whole as an unbroken run"""
+    return [start for start in range(len(whole) - len(part) + 1) if whole[start:start + len(part)] == part]
 
 def divide_chain(chain_at, lengths):
     """residues of an atomistic input chain, divided into runs of the given lengths"""
@@ -428,21 +423,26 @@ def divide_chain(chain_at, lengths):
         start += length
     return parts
 
+def same_residues_in_order(sys_type):
+    """whether the atomistic input holds the residues of the CG protein in the same order, however they are divided"""
+    seq_at, seq_cg = g_var.seq_at[sys_type], g_var.seq_cg[sys_type]
+    return [r for c in sorted(seq_at) for r in seq_at[c]] == [r for c in sorted(seq_cg) for r in seq_cg[c]]
+
 def divide_input_as_cg(sys_type):
     """Divide the atomistic input wherever the CG protein is divided.
 
     The input's chains are found by C-N distance and the CG chains by the CG beads, so the two ends at missing residues
     can be one chain in the input and two in the CG. The joined chain is then in no single CG chain and all of it was
     left out. When both hold the same residues in the same order, the input is divided at the CG chain ends too; divisions
-    only the input has are kept. Otherwise a chain found in no CG chain is divided where its residue numbers jump, if every
-    piece is then found.
+    only the input has are kept. Otherwise a chain found in no CG chain is divided where the residue numbers of the
+    supplied file jump, if every piece is then found.
     """
     seq_at, seq_cg = g_var.seq_at[sys_type], g_var.seq_cg[sys_type]
     raw = g_var.atomistic_protein_input_raw
-    unmatched = [c for c in range(len(raw)) if all(find_sequence(seq_at[c], cg) is None for cg in seq_cg.values())]
-    if not unmatched:
+    unmatched = [c for c in range(len(raw)) if not any(find_sequence(seq_at[c], cg) for cg in seq_cg.values())]
+    same_order = same_residues_in_order(sys_type)
+    if not unmatched and not same_order:
         return
-    same_order = [r for c in range(len(raw)) for r in seq_at[c]] == [r for c in range(len(seq_cg)) for r in seq_cg[c]]
     cg_ends = set(np.cumsum([len(seq_cg[c]) for c in range(len(seq_cg))]).tolist())
     divided, start = [], 0
     for chain_at in range(len(raw)):
@@ -451,65 +451,286 @@ def divide_input_as_cg(sys_type):
         if same_order:
             cuts = [i for i in range(1, length) if start + i in cg_ends]
         elif chain_at in unmatched:
-            numbers = list(raw[chain_at])
+            numbers = [next(iter(residue.values())).get('number', number) for number, residue in raw[chain_at].items()]
             jumps = [i for i in range(1, length) if numbers[i] != numbers[i-1] + 1]
             edges = [0] + jumps + [length]
-            if all(any(find_sequence(seq_at[chain_at][a:b], cg) is not None for cg in seq_cg.values()) for a, b in zip(edges, edges[1:])):
+            if all(any(find_sequence(seq_at[chain_at][a:b], cg) for cg in seq_cg.values()) for a, b in zip(edges, edges[1:])):
                 cuts = jumps
         edges = [0] + cuts + [length]
         divided += divide_chain(chain_at, [b - a for a, b in zip(edges, edges[1:])])
         if cuts:
-            print('Atomistic input chain '+str(chain_at)+' divided into '+str(len(cuts)+1)+' as in the CG protein')
+            print('Atomistic input chain '+str(chain_at)+' divided into '+str(len(cuts)+1)+
+                  (' as in the CG protein' if same_order else ' at missing residues'))
         start += length
     if len(divided) != len(raw):
         g_var.atomistic_protein_input_raw = dict(enumerate(divided))
         g_var.chain_count = len(divided)
         check_sequence()
 
+def supplied_chain_ids():
+    """The chain that every part of the atomistic input belongs to: its letter and a number. A residue number that comes
+    again with the same letter, or without letters (a .gro file), is of another chain."""
+    ids, numbers, count = [], {}, {}
+    for _, part in sorted(g_var.atomistic_protein_input_raw.items()):
+        atoms = [next(iter(residue.values())) for residue in part.values()]
+        letter = str(atoms[0].get('chain') or '').strip()
+        found = {atom.get('number', number) for number, atom in zip(part, atoms)}
+        if numbers.setdefault(letter, set()) & found:
+            count[letter], numbers[letter] = count.get(letter, 0)+1, set()
+        numbers[letter] |= found
+        ids.append((letter, count.get(letter, 0)))
+    return ids
+
 def align_chain_sequence(sys_type):
 #### Place every chain of the supplied structure, or part of a chain if it has gaps, on a CG chain with that sequence:
-####   - the CG chain that holds the part before it, if both have the same chain ID
-####   - a CG chain it covers from end to end
-####   - the first CG chain it fits in, but not one that a complete chain still to come needs
+#### first by sequence and order, then by position where several CG chains have the sequence
     divide_input_as_cg(sys_type)
+    raw = g_var.atomistic_protein_input_raw
     seq_at, seq_cg = g_var.seq_at[sys_type], g_var.seq_cg[sys_type]
-    cg_sequence = copy.deepcopy(seq_cg)
-    to_come = [seq_at[chain] for chain in range(len(g_var.atomistic_protein_input_raw))]
-    last_chain = {}
-    for chain_at in range(len(g_var.atomistic_protein_input_raw)):
-        sequence = to_come.pop(0)
-        chain_id = next((atom.get('chain') for residue in g_var.atomistic_protein_input_raw[chain_at].values()
-                         for atom in residue.values()), None)
-        places = {chain: find_sequence(sequence, cg_sequence[chain]) for chain in cg_sequence}
-        def preference(chain):
-            if last_chain.get(chain_id) == chain:
-                return 0
-            if cg_sequence[chain] == sequence:
-                return 1
-            free = [other for other in cg_sequence if cg_sequence[other] == seq_cg[chain]]
-            return 3 if chain in free and len(free) <= to_come.count(seq_cg[chain]) else 2
-        places = {chain: start for chain, start in places.items() if start is not None}
-        if not places:
-            print('\nCannot find a match for user supplied chain: '+str(chain_at))#+'\n\nAtomistic chain:\n'+str(seq_user[chain_at]),'\n\nIn CG:\n'+str(sequence))
+    fits = {part: [(chain, start) for chain in seq_cg for start in find_sequence(seq_at[part], seq_cg[chain])] for part in sorted(raw)}
+    sort_chains(sys_type)
+    placed = place_by_order(fits, sys_type)
+    if any(places and part not in placed for part, places in fits.items()):
+        #### more copies than the CG has, and residues can be missing in each: the most complete copies first
+        ids = supplied_chain_ids()
+        held = {chain_id: sum(len(seq_at[part]) for part in fits if fits[part] and ids[part] == chain_id) for chain_id in ids}
+        complete = place_by_order(fits, sys_type, sorted(fits, key=lambda part: (-held[ids[part]], ids.index(ids[part]), part)))
+        if sum(len(seq_at[part]) for part in complete) > sum(len(seq_at[part]) for part in placed):
+            placed = complete
+    placed = place_by_position(placed, fits, sys_type)
+    for part in fits:
+        if part not in placed:
+            print('\nCannot find a match for user supplied chain: '+str(part)+(', another copy is used' if fits[part] else ''))
             continue
-        chain_cg = min(places, key=lambda chain: (preference(chain), chain))
-        start, end = places[chain_cg], places[chain_cg]+len(sequence)
-        part = {start+resid: residue for resid, residue in enumerate(g_var.atomistic_protein_input_raw[chain_at].values())}
-        g_var.atomistic_protein_input_aligned.setdefault(chain_cg, {})[str(start)+':'+str(end)] = part
-        cg_sequence[chain_cg] = mask_sequence(cg_sequence[chain_cg], start, end)
-        g_var.cg_chain_group[chain_at] = last_chain[chain_id] = chain_cg
-
+        chain, start = placed[part]
+        residues = {start+position: residue for position, residue in enumerate(raw[part].values())}
+        g_var.atomistic_protein_input_aligned.setdefault(chain, {})[str(start)+':'+str(start+len(residues))] = residues
+        g_var.cg_chain_group[part] = chain
+    if not placed:
+        print('WARNING: the supplied structure is not used. None of its chains has the sequence of a CG chain, or of a part of one')
     check_chain_alignment_coverage(sys_type)
 
-    if len(g_var.atomistic_protein_input_raw) < len(g_var.seq_cg[sys_type]):
+    if len(raw) < len(seq_cg):
         print('### WARNING you have supplied fewer chains than exist in the CG system ###\n')
-    if len(g_var.atomistic_protein_input_aligned) > 0:
-        g_var.user_at_input = True
-    else: 
-        g_var.user_at_input = False
-    sort_chains(sys_type)
+    g_var.user_at_input = len(placed) > 0
     if g_var.args.v >= 2:
         print(gen.print_sequnce_info('PROTEIN'))
+
+def overlapping(placed, place, length):
+    """the parts that are placed on any of these residues: length residues from place, a CG chain and a position in it"""
+    chain, start = place
+    seq_at = g_var.seq_at['PROTEIN']
+    return [part for part, (other, first) in placed.items() if other == chain and first < start+length and start < first+len(seq_at[part])]
+
+def place_by_order(fits, sys_type, order=None):
+    """{part of the atomistic input: (CG chain, position)}, every part on residues of its own, the parts taken in the given
+    order (default: as supplied). By preference
+       - the same residue of the CG, if the atomistic input and the CG hold the same residues in the same order
+       - the CG chain that holds the part before it, if both are of the same chain, and there behind that part
+       - a CG chain that it covers from end to end, if it is a whole chain
+       - the first CG chain that it fits in, but not one that a whole chain still to come needs,
+         nor before or between parts that are placed already
+    """
+    seq_at, seq_cg = g_var.seq_at[sys_type], g_var.seq_cg[sys_type]
+    ids = supplied_chain_ids()
+    whole = [ids.count(chain_id) == 1 for chain_id in ids]
+    own = {}
+    if same_residues_in_order(sys_type):
+        residues = [(chain, position) for chain in sorted(seq_cg) for position in range(len(seq_cg[chain]))]
+        own = {part: residues[sum(len(seq_at[other]) for other in range(part))] for part in fits}
+    placed, last, ends, order = {}, {}, {}, list(fits) if order is None else order
+    for number, part in enumerate(order):
+        length = len(seq_at[part])
+        to_come = [seq_at[other] for other in order[number+1:] if whole[other]]
+        def preference(place):
+            chain, start = place
+            if place == own.get(part):
+                return 0
+            if start < ends.get(chain, 0):
+                return 5
+            if chain == last.get(ids[part]):
+                return 1
+            if chain not in ends and whole[part] and seq_cg[chain] == seq_at[part]:
+                return 2
+            needed = chain not in ends and to_come.count(seq_cg[chain]) >= sum(
+                other not in ends and seq_cg[other] == seq_cg[chain] for other in seq_cg)
+            return 4 if needed else 3
+        free = [place for place in fits[part] if not overlapping(placed, place, length)]
+        if free:
+            chain, start = placed[part] = min(free, key=lambda place: (preference(place), place))
+            last[ids[part]], ends[chain] = chain, max(start+length, ends.get(chain, 0))
+    return make_room(placed, fits, order)
+
+def make_room(placed, fits, order):
+    """Places for the parts that have none, where others can move to free one."""
+    seq_at = g_var.seq_at['PROTEIN']
+    def move(part, moving):
+        blocked = [(overlapping(placed, place, len(seq_at[part])), place) for place in fits[part] if (part, place) not in tried]
+        for others, place in sorted(blocked, key=lambda item: len(item[0])):
+            if (part, place) in tried or moving & set(others):
+                continue
+            tried.add((part, place))
+            before = dict(placed)
+            for other in others:
+                del placed[other]
+            placed[part] = place
+            if all(move(other, moving | set(others)) for other in others):
+                return True
+            placed.clear()
+            placed.update(before)
+        return False
+    tried = set()                #### without success for one part, these are of no use for the next one either
+    for part in order:
+        if part not in placed and move(part, {part}):
+            tried.clear()
+    return placed
+
+def place_by_position(placed, fits, sys_type):
+    """The places of place_by_order, corrected with the positions of the parts in the atomistic input, which has to fit on
+    the CG as rigid bodies: the parts of a CG chain together, and the CG chains of a group (-group). Any copy of a chain has
+    the right sequence, but with parts of two copies on one CG chain, or the copies in another order, they do not fit.
+    The best places have the lowest cost, in squared A summed over the residues: the squared distance to the CG,
+    LEFT_OUT for a residue without a place, and MIXED for one on a CG chain with more of another copy."""
+    LEFT_OUT, MIXED = 20**2, 14**2
+    seq_at, seq_cg, groups, ids = g_var.seq_at[sys_type], g_var.seq_cg[sys_type], g_var.group_chains, supplied_chain_ids()
+    cg = {chain: np.array([xyz[:3] for xyz in g_var.backbone_coords.get(chain, [])]) for chain in seq_cg}
+    if not placed or any(len(cg[chain]) != len(seq_cg[chain]) for chain in seq_cg):
+        return placed
+    #### for every part and place the sums that the best fit is found from: of the supplied backbone (a) and its CG beads (c)
+    rows, sums = {}, []
+    for part, places in fits.items():
+        backbone = [np.array([[*atom['coord'], atom['frag_mass']] for atom in residue.values() if atom['frag_mass'] > 0])
+                    for residue in g_var.atomistic_protein_input_raw[part].values()]
+        held = [number for number, atoms in enumerate(backbone) if len(atoms)]
+        if not held:
+            return placed
+        a = np.array([np.average(backbone[number][:,:3], axis=0, weights=backbone[number][:,3]) for number in held])
+        for chain, start in places:
+            c = cg[chain][np.array(held)+start]
+            rows[part, (chain, start)] = len(sums)
+            sums.append(np.concatenate([[len(a)], a.sum(axis=0), c.sum(axis=0), a.T.dot(c).ravel(), [np.sum(a**2)+np.sum(c**2)]]))
+    sums, items = np.array(sums), list(rows)
+    length = {part: len(seq_at[part]) for part, places in fits.items() if places}
+    def best_fit(total):
+        """rotation, translation and the squared distances that are left, summed"""
+        a, c = total[1:4]/total[0], total[4:7]/total[0]
+        u, sizes, vt = np.linalg.svd(total[7:16].reshape(3, 3)-total[0]*np.outer(a, c))
+        turned = np.array([1, 1, np.sign(np.linalg.det(u.dot(vt)))])
+        rotation = (u*turned).dot(vt)
+        return rotation, c-a.dot(rotation), max(0, total[16]-total[0]*(a.dot(a)+c.dot(c))-2*np.sum(sizes*turned))
+    def misfit(places, body_of, bodies):
+        left = 0
+        for body in bodies:
+            held = [rows[item] for item in places.items() if body_of[item[1][0]] == body]
+            left += best_fit(sums[held].sum(axis=0))[2] if held else 0
+        return left
+    def mixed(places):
+        """parts on a CG chain with more residues of another copy, while their own copy has parts elsewhere too"""
+        on_chain, found = {}, []
+        for part, (chain, _) in places.items():
+            on_chain.setdefault(chain, {}).setdefault(ids[part], []).append(part)
+        for copies in on_chain.values():
+            if len(copies) > 1:
+                most = max(copies, key=lambda copy: sum(length[part] for part in copies[copy]))
+                found += [part for copy, parts in copies.items() if copy != most for part in parts
+                          if any(ids[other] == copy and other not in parts for other in length)]
+        return found
+    def cost(places, body_of, bodies):
+        return (misfit(places, body_of, bodies) + MIXED*sum(length[part] for part in mixed(places))
+                + LEFT_OUT*sum(length[part] for part in length if part not in places))
+    def exchange(places, body_of, closer):
+        """let two parts change places, or one move to a free place, if that brings them this much closer to the CG (A)"""
+        def better(part):
+            chain, start = places[part]
+            for place in fits[part]:
+                others = [other for other in overlapping(places, place, len(seq_at[part])) if other != part]
+                if place == places[part] or len(others) > 1:
+                    continue
+                trial = {number: old for number, old in places.items() if number not in others}
+                trial[part] = place
+                for other in others:
+                    back = [old for old in fits[other] if old[0] == chain and not overlapping(trial, old, len(seq_at[other]))]
+                    if back:
+                        trial[other] = min(back, key=lambda old: abs(old[1]-start))
+                bodies = {body_of[chain], body_of[place[0]]}
+                if len(trial) == len(places) and (cost(places, body_of, bodies)-cost(trial, body_of, bodies)
+                                                  > closer**2*sum(length[moved] for moved in [part]+others)):
+                    return trial
+            return None
+        for _ in range(10):
+            before = places
+            for part in sorted(places):
+                body = body_of[places[part][0]]
+                alone = sum(body_of[chain] == body for chain, _ in places.values()) == 1
+                if len(fits[part]) > 1 and not alone and cost(places, body_of, [body]) > closer**2*length[part]:
+                    places = better(part) or places
+            if places == before:
+                break
+        return places
+
+    def leave_out(places, body_of):
+        """without the parts of another copy on a CG chain that are far from their place there"""
+        for part in mixed(places):
+            without = {other: place for other, place in places.items() if other != part}
+            body = [body_of[places[part][0]]]
+            if cost(without, body_of, body) < cost(places, body_of, body):
+                places = without
+        return places
+
+    #### 1. Parts on a CG chain that do not belong together
+    chains = {chain: chain for chain in seq_cg}
+    placed = leave_out(exchange(placed, chains, 3), chains)
+
+    #### 2. Several CG chains as one body: put the supplied chains on the CG chains one by one, and look how much of the
+    #### rest is then within 20 A of a place. Of the best of these, keep the one with the lowest cost
+    if len(set(groups.values())) == len(groups):
+        return placed
+    bodies = set(groups.values())
+    def deviation(places):
+        return np.sqrt(misfit(places, groups, bodies)/sum(length[part] for part in places))
+    def nearest(total, within=np.inf):
+        """every part on its nearest place, and how far it is from there (squared), with the best fit for these sums"""
+        rotation, moved, _ = best_fit(total)
+        n, a, c = sums[:,0], sums[:,1:4].dot(rotation), sums[:,4:7]
+        away = (sums[:,16]-2*sums[:,7:16].dot(rotation.ravel())+2*(a-c).dot(moved))/n+moved.dot(moved)
+        near = np.nonzero(away < within)[0]
+        places, taken, off = {}, {chain: [] for chain in seq_cg}, {}
+        for row in near[np.argsort(away[near], kind='stable')]:
+            part, (chain, start) = items[row]
+            end = start+length[part]
+            if part not in places and all(end <= first or last <= start for first, last in taken[chain]):
+                places[part], off[part] = (chain, start), away[row]
+                taken[chain].append((start, end))
+        return places, off
+    given, lowest, trials = placed, cost(placed, groups, bodies), []
+    copies = sorted(set(ids[part] for part in length), key=lambda copy: -sum(length[part] for part in length if ids[part] == copy))
+    #### any one chain shows where the rest of a complex goes, so in a large one (a capsid) it is enough to try a few
+    for copy in copies[:max(12, len(copies)-len(seq_cg)+1)]:
+        for chain in seq_cg:
+            source = {}
+            for part in length:
+                if ids[part] == copy:
+                    free = [place for place in fits[part] if place[0] == chain and not overlapping(source, place, len(seq_at[part]))]
+                    source.update({part: free[0]} if free else {})
+            if source:
+                total = sums[[rows[item] for item in source.items()]].sum(axis=0)
+                off = nearest(total, LEFT_OUT)[1]
+                trials.append((sum(length[part]*(off[part]-LEFT_OUT) for part in off), len(trials), total))
+    for _, _, total in sorted(trials)[:10]:
+        if deviation(placed) < 2 and len(placed) == len(length):          #### A; no other order is better than that
+            break
+        trial = leave_out(make_room(nearest(total)[0], fits, list(fits)), groups)
+        if cost(trial, groups, bodies) < lowest-sum(length[part] for part in trial):
+            placed, lowest = trial, cost(trial, groups, bodies)
+    if deviation(placed) >= 2:   #### the groups can be arranged differently, so that no one chain shows where all go
+        placed = exchange(placed, groups, 1)
+    if placed != given:
+        print('Identical chains of the supplied structure are in another order than in the CG system. Reordered them for '
+              '-group: RMSD to the CG {:.1f} -> {:.1f} A'.format(deviation(given), deviation(placed)))
+    if deviation(placed) > 10:
+        print('WARNING: the supplied structure does not fit the CG system as grouped (RMSD {:.0f} A). '.format(deviation(placed))+
+              'Supply the chains of one complex, or leave out -group to fit every chain on its own')
+    return placed
 
 def sort_chains(sys_type):
     """The rigid-body group of each CG chain, from -group: a chain each by default and for 'chain', one for 'all', or as
@@ -528,70 +749,6 @@ def sort_chains(sys_type):
         g_var.group_chains = {i: given.get(i, spare + i) for i in chains}
     else:
         raise CG2ATError('Failed to parse chain sorting')
-    match_identical_chains(sys_type)
-
-def match_identical_chains(sys_type):
-#### Supplied chains are given to CG chains of the same sequence in the order of the two files. Fitted one by one, any
-#### order will do, but in a rigid group a homomer whose chains are listed in another order lands on the wrong chains.
-#### Put the supplied complex on the CG one by one chain at a time, pair the other chains by distance, and keep the
-#### pairing whose groups fit the CG best. chains are the supplied ones, named after the CG chain they were given to
-    aligned, seq_cg = g_var.atomistic_protein_input_aligned, g_var.seq_cg[sys_type]
-    chains = sorted(aligned)
-    groups = g_var.group_chains          #### group of each CG chain
-    if len(set(map(tuple, seq_cg.values()))) == len(seq_cg) or len(set(groups.values())) == len(groups):
-        return
-    cg = {chain: np.array([xyz[:3] for xyz in g_var.backbone_coords[chain]]) for chain in seq_cg}
-    at, covered = {}, {}         #### backbone of the supplied residues, and their position in the chain
-    for chain in chains:
-        centres, covered[chain] = [], []
-        for part in aligned[chain].values():
-            for position, residue in part.items():
-                atoms = np.array([[*atom['coord'], atom['frag_mass']] for atom in residue.values() if atom['frag_mass'] > 0])
-                if len(atoms):
-                    centres.append(np.average(atoms[:,:3], axis=0, weights=atoms[:,3]))
-                    covered[chain].append(position)
-        at[chain] = np.array(centres)
-        if not centres or len(cg[chain]) != len(seq_cg[chain]):
-            return
-    def fit(mobile, target):
-        return at_mod.kabsch_rotate(mobile-mobile.mean(axis=0), target-target.mean(axis=0))
-    def deviation(pairs):
-        total = 0
-        for group in {groups[chain] for chain in pairs.values()}:
-            members = [chain for chain in chains if groups[pairs[chain]] == group]
-            mobile = np.concatenate([at[chain] for chain in members])
-            target = np.concatenate([cg[pairs[chain]][covered[chain]] for chain in members])
-            moved = (mobile-mobile.mean(axis=0)).dot(fit(mobile, target))
-            total += np.sum((moved-(target-target.mean(axis=0)))**2)
-        return np.sqrt(total/sum(map(len, at.values())))
-    same = {chain: [other for other in seq_cg if seq_cg[other] == seq_cg[chain]] for chain in chains}
-    column = {chain: number for number, chain in enumerate(seq_cg)}
-    best = {chain: chain for chain in chains}
-    first = lowest = deviation(best)
-    #### any one chain shows where the rest of a complex goes, so in a large one (a capsid) it is enough to try a few
-    for source in sorted(chains, key=lambda chain: -len(at[chain]))[:12]:
-        for target in same[source]:
-            if lowest < 2:       #### A; no other order is better than that
-                break
-            on_target = cg[target][covered[source]]
-            rotation = fit(at[source], on_target)
-            cost = np.full((len(chains), len(seq_cg)), 1e6)
-            for row, chain in enumerate(chains):
-                moved = (at[chain]-at[source].mean(axis=0)).dot(rotation)+on_target.mean(axis=0)
-                away = np.array([cg[other] for other in same[chain]])[:,covered[chain]]-moved
-                cost[row, [column[other] for other in same[chain]]] = np.sqrt(np.mean(np.sum(away**2, axis=2), axis=1))
-            pairs = {chains[row]: list(seq_cg)[number] for row, number in zip(*linear_sum_assignment(cost))}
-            value = deviation(pairs)
-            if value < lowest-0.01:
-                best, lowest = pairs, value
-    if any(chain != supplied for supplied, chain in best.items()):
-        print('Identical chains of the supplied structure are in another order than in the CG system. Reordered them for '
-              '-group: RMSD to the CG {:.1f} -> {:.1f} A'.format(first, lowest))
-        g_var.atomistic_protein_input_aligned = {best[chain]: aligned[chain] for chain in chains}
-        g_var.cg_chain_group = {number: best[chain] for number, chain in g_var.cg_chain_group.items()}
-        g_var.skip_disul = dict.fromkeys(g_var.skip_disul, False)
-        check_chain_alignment_coverage(sys_type)
-
 
 def check_chain_alignment_coverage(sys_type):
     for key, chain in g_var.atomistic_protein_input_aligned.items():
@@ -603,12 +760,6 @@ def check_chain_alignment_coverage(sys_type):
             g_var.skip_disul[key]=True
         else:
             g_var.skip_disul[key]=False
-
-def mask_sequence(sequence, st, end):
-    for index, residue in enumerate(sequence):
-        if st <= index < end:
-            sequence[index]='-'
-    return sequence
 
 #####   aligning user protein chains
 

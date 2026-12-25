@@ -29,8 +29,9 @@ def helix(i):
     return np.array([2.3 * np.cos(np.radians(100 * i)), 2.3 * np.sin(np.radians(100 * i)), 1.5 * i])
 
 
-def residues(sequence, first=1, numbers=None, offset=0, sg=None):
-    """raw input chain: {residue number: {atom number: atom}}, a backbone atom per residue and SG for cysteines"""
+def residues(sequence, first=1, numbers=None, offset=0, sg=None, chain_id=' ', supplied=None):
+    """raw input chain: {residue number: {atom number: atom}}, a backbone atom per residue and SG for cysteines;
+    supplied: the residue numbers in the user's file"""
     chain, n = {}, 0
     for i, letter in enumerate(sequence):
         number = numbers[i] if numbers else first + i
@@ -41,7 +42,9 @@ def residues(sequence, first=1, numbers=None, offset=0, sg=None):
         for name, coord, mass in atoms:
             n += 1
             chain[number][n] = {'coord': np.array(coord, dtype=float), 'atom': name, 'res_type': NAMES[letter],
-                                'frag_mass': mass, 'resid': number}
+                                'frag_mass': mass, 'resid': number, 'chain': chain_id}
+            if supplied:
+                chain[number][n]['number'] = supplied[i]
     return chain
 
 
@@ -90,6 +93,50 @@ class TestInputChainDivision(unittest.TestCase):
         self.assertEqual(self.parts(), {0: ['0:5'], 1: ['0:6'], 2: ['0:5']})
         self.assertNotIn('Cannot find a match', out)
         self.assertEqual(list(self.g.atomistic_protein_input_raw[1]), [9, 10, 11, 12, 13, 14])
+
+    def test_joined_chain_that_fits_in_another_copy_is_divided(self):
+        # the CG divides the first copy only: the joined first copy fits whole on the second
+        self.load([residues('AGLKSVVEKLG', chain_id='A'), residues('AGLKSVVEKLG', offset=50, chain_id='B')],
+                  ['AGLKS', 'VVEKLG', 'AGLKSVVEKLG'])
+        self.assertEqual(self.parts(), {0: ['0:5'], 1: ['0:6'], 2: ['0:11']})
+        self.assertEqual(self.g.cg_chain_group, {0: 0, 1: 1, 2: 2})
+
+    def test_pieces_stay_with_their_own_chain(self):
+        s = 'AGLKSVVEKLG'
+        # without chain letters (.gro) the numbers tell: they jump at a gap and start again at the next chain
+        for one, two in (('A', 'B'), (' ', ' ')):
+            a = [residues('AGLKS', chain_id=one), residues('KLG', first=9, offset=8, chain_id=one)]
+            b = [residues('AGLKS', offset=50, chain_id=two), residues('KLG', first=9, offset=58, chain_id=two)]
+            # the CG has both ends of one copy as chains of their own
+            for cg, places in (([s, 'AGLKS', 'KLG'], {0: 0, 1: 0, 2: 1, 3: 2}), ([s, s], {0: 0, 1: 0, 2: 1, 3: 1})):
+                self.load(a + b, cg)
+                self.assertEqual(self.g.cg_chain_group, places)
+            # the first chain lacks its first residues: those of the second do not belong there
+            self.load([a[1]] + b, [s, s])
+            self.assertEqual(self.g.cg_chain_group, {0: 0, 1: 1, 2: 1})
+
+    def test_chains_without_letters(self):
+        # first residue number of each part of 5 residues: a number that comes again is of another chain
+        for numbers, chains in (((1, 8, 1, 9), (0, 0, 1, 1)), ((1, 6, 12, 40), (0, 0, 0, 0)), ((1, 1, 1, 9), (0, 1, 2, 2))):
+            for letter in ('', 'A'):
+                self.g.atomistic_protein_input_raw = {i: residues('AGLKS', first=first, chain_id=letter) for i, first in enumerate(numbers)}
+                self.assertEqual(self.p.supplied_chain_ids(), [(letter, chain) for chain in chains])
+
+    def test_a_piece_goes_behind_the_piece_before_it(self):
+        # AG is also the start of the chain, which the input lacks
+        self.load([residues('LKS', chain_id='A'), residues('AG', chain_id='A')], ['AGLKSAGVV'])
+        self.assertEqual(self.parts(), {0: ['2:5', '5:7']})
+
+    def test_missing_residue_in_the_users_numbering(self):
+        # AT_INPUT_n.pdb is numbered on from 0, which hid the jump: the whole chain was left out
+        out = self.load([residues('AGLKSVEKLG', first=0, supplied=[1, 2, 3, 4, 5, 7, 8, 9, 10, 11])], ['AGLKSVVEKLG', 'KKLSA'])
+        self.assertEqual(self.parts(), {0: ['0:5', '6:11']})
+        self.assertNotIn('Cannot find a match', out)
+
+    def test_grouped_input_that_matches_nothing(self):
+        # ZeroDivisionError
+        for groups in ('all', {0: 0, 1: 0}):
+            self.assertIn('the supplied structure is not used', self.load([residues('EEEEEE')], ['AGLKS', 'AGLKS'], groups))
 
     def test_copies_keep_their_own_chains(self):
         # the first copy is joined, the second is not: each piece goes to its own copy
@@ -172,6 +219,16 @@ class TestInputChainDivision(unittest.TestCase):
         from cg2at_lite.bin import gen
         self.load([residues('AGLKS'), residues('EEEEEE')], ['AGLKS', 'VVEKLG'])
         self.assertIn('AT chain: 1 -> not in the CG protein', gen.print_sequence_info('PROTEIN'))
+
+    def test_sequence_summary_changes_nothing(self):
+        # the gaps it shows were written into the sequences, which the disulphide search reads afterwards
+        from cg2at_lite.bin import gen
+        self.load([residues('GLKS', chain_id='A'), residues('KLG', offset=8, chain_id='A')], ['AGLKSVVEKLG'])
+        before = {chain: list(sequence) for chain, sequence in self.g.seq_at['PROTEIN'].items()}
+        for verbose in (1, 2, 3):
+            with mock.patch.object(self.g.args, 'v', verbose):
+                self.assertIn('-GLKS', gen.print_sequence_info('PROTEIN').replace(' ', ''))
+        self.assertEqual(self.g.seq_at['PROTEIN'], before)
 
     def test_disulphides_come_from_the_input(self):
         s = 'AGCLKSVVECKLG'
