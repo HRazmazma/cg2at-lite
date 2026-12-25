@@ -142,6 +142,9 @@ def compute_tdc():
     print('{0} frames, {1} chains, global TDC {2:.1f}/100'.format(n_frames, len(tdc_chains), np.mean(all_tdc)))
     print('Residues HIGH (TDC>=70): {0}  MEDIUM: {1}  LOW (TDC<{2:.0f}, unrestrained): {3}'.format(
           n_conf['HIGH'], n_conf['MEDIUM'], args.refine_tdc, n_conf['LOW']))
+    if n_frames < tdg.MIN_SAMPLES_UNIMODAL:
+        print('WARNING: phi and psi are restrained only with {0} frames or more, so -refine will not restrain any. Use a '
+              'smaller -refine_step (now {1}) or a longer trajectory'.format(tdg.MIN_SAMPLES_UNIMODAL, args.refine_step))
     print('Per-residue TDC scores saved in: '+log)
 
 
