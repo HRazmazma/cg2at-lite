@@ -448,7 +448,7 @@ How it fits into the pipeline:
 |---|---|---|
 | `-refine` | — | CG trajectory (e.g. `.xtc`) |
 | `-refine_top` | `-c` file | Topology for the trajectory (`.tpr`/`.gro`/`.pdb`) if `-c` does not match it |
-| `-refine_step` / `-refine_b` / `-refine_e` | `10` / `0` / end | Frame stride and time window (ps) |
+| `-refine_step` / `-refine_b` / `-refine_e` | `10` / `0` / end | Frame stride and time window (ps). At least 30 frames must be left; use `-refine_step 1` for a short trajectory |
 | `-refine_kmax` / `-refine_sigma` / `-refine_tdc` | `500` / `30` / `40` | Max force constant (kJ/mol/rad²), decay scale (°), minimum TDC to restrain |
 | `-refine_dphi` | adaptive | Fixed restraint tolerance (°) |
 | `-refine_komega` | `1000` | Force constant that keeps the peptide bonds trans (kJ/mol/rad²); `0` turns this off |
