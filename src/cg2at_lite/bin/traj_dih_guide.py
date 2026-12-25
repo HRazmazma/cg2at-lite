@@ -112,7 +112,7 @@ except Exception:
 import matplotlib.pyplot as plt
 
 import MDAnalysis as mda
-from MDAnalysis.lib.distances import calc_dihedrals
+from MDAnalysis.lib.distances import calc_bonds, calc_dihedrals, minimize_vectors
 from scipy.stats import circmean, circstd
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -128,6 +128,8 @@ DPHI_MAX             = 20.0   # degrees — maximum adaptive dphi
 DPHI_SCALE           = 0.3    # fraction of std used for dphi
 K_MAX                = 500.0  # kJ/mol/rad² — conservative default (was 1000)
                                # Use --kmax 1000 for stronger restraints
+K_OMEGA              = 1000.0 # kJ/mol/rad² — keeps peptide bonds trans
+DPHI_OMEGA           = 20.0   # degrees — peptide bonds may bend this far freely
 
 # Multimodality filter parameters
 # These are applied AFTER TDC filtering — only for high/medium confidence
@@ -567,7 +569,7 @@ def write_dihedral_restraints(distributions, per_res_TDC, per_res_stats=None,
                                aa_pdb=None, output_itp=None,
                                k_max=K_MAX, sigma=SIG_INFLECTION, tdc_low=TDC_LOW,
                                fixed_dphi=None, dphi_fixed=None,
-                               min_samples=MIN_SAMPLES_UNIMODAL):
+                               min_samples=MIN_SAMPLES_UNIMODAL, k_omega=K_OMEGA):
     """
     Write GROMACS [ dihedral_restraints ] ITP using AA atom indices.
 
@@ -579,6 +581,12 @@ def write_dihedral_restraints(distributions, per_res_TDC, per_res_stats=None,
         Bimodal distributions are skipped — their circular mean is
         meaningless and would force the structure into an incorrect
         conformation.
+
+    Peptide bonds:
+        Where the starting model is far from the trajectory average (e.g. a
+        peptide that is turned over in the last CG frame), φ and ψ can also
+        reach their targets by turning the peptide bond over to cis. Every
+        peptide bond is therefore held trans, or cis where aa_pdb has it cis.
 
     Atom indices are read from the de novo cg2at-lite AA output (aa_pdb).
     Residues are matched by sequential position for robustness.
@@ -597,6 +605,7 @@ def write_dihedral_restraints(distributions, per_res_TDC, per_res_stats=None,
     fixed_dphi    : float  if set, use fixed dphi instead of adaptive
     dphi_fixed    : float  alias for fixed_dphi (backward compatibility)
     min_samples   : int    minimum frames for multimodality check
+    k_omega       : float  force constant for the peptide bonds, 0 = none
     """
     # Accept both parameter name variants for backward compatibility
     _fixed_dphi = fixed_dphi if fixed_dphi is not None else dphi_fixed
@@ -628,6 +637,9 @@ def write_dihedral_restraints(distributions, per_res_TDC, per_res_stats=None,
         ';\n',
         f';   dphi = {"fixed " + str(_fixed_dphi) + "°" if _fixed_dphi else "adaptive clip(σ×" + str(DPHI_SCALE) + ", " + str(DPHI_MIN) + "°, " + str(DPHI_MAX) + "°)"}\n',
         f';   TDC < {tdc_low:.0f} (LOW confidence) → residue skipped\n',
+        ';\n',
+        f'; Peptide bonds (OMEGA): held trans, or cis if built cis, '
+        f'k = {k_omega:.0f} kJ/mol/rad², dphi = {DPHI_OMEGA:.0f}°\n',
         ';\n',
         '[ dihedral_restraints ]\n',
         '; ai    aj    ak    al   type    phi(deg)  dphi(deg)  kfac(kJ/mol/rad2)\n',
@@ -752,6 +764,30 @@ def write_dihedral_restraints(distributions, per_res_TDC, per_res_stats=None,
             except IndexError:
                 pass
 
+    # ── OMEGA: CA(i) - C(i) - N(i+1) - CA(i+1) ─────────────────────────────
+    n_omega, cis, box = 0, [], _box(u_aa.dimensions)
+    for (aa_res, _), (next_aa, _) in zip(aa_to_cg, aa_to_cg[1:]):
+        if not k_omega > 0:
+            break
+        try:
+            atoms = [res.atoms.select_atoms(f"name {name}")[0]
+                     for res, name in ((aa_res, 'CA'), (aa_res, 'C'), (next_aa, 'N'), (next_aa, 'CA'))]
+        except IndexError:
+            continue
+        if calc_bonds(atoms[1].position, atoms[2].position, box=box) > 3.0:   # not bonded: a gap or another chain
+            continue
+        omega  = float(np.degrees(calc_dihedrals(*[a.position for a in atoms], box=box)))
+        target = 0.0 if abs(omega) < 90 else 180.0
+        label  = f'{aa_res.resname}{aa_res.resid}-{next_aa.resname}{next_aa.resid}'
+        if target == 0:
+            cis.append(label)
+        lines.append(f'; OMEGA {label}  built={omega:.1f}°  dphi={DPHI_OMEGA:.1f}°  k={k_omega:.1f}\n')
+        ai, aj, ak, al = [a.index + 1 for a in atoms]
+        lines.append(
+            f'  {ai:<6} {aj:<6} {ak:<6} {al:<6}  1  '
+            f'{target:>8.2f}  {DPHI_OMEGA:>5.2f}  {k_omega:>8.2f}\n')
+        n_omega += 1
+
     with open(output_itp, 'w') as f:
         f.writelines(lines)
 
@@ -764,6 +800,8 @@ def write_dihedral_restraints(distributions, per_res_TDC, per_res_stats=None,
 
     print(f"Dihedral restraints written → {output_itp}")
     print(f"  Restraints written : {n_written}")
+    print(f"  Peptide bonds held : {n_omega}  "
+          f"({len(cis)} cis{': ' + ', '.join(cis) if cis else ''})")
     print(f"  Skipped (bimodal)  : {n_bimodal}  "
           f"(multimodality filter — circular mean would be meaningless)")
     print(f"  Skipped (low TDC)  : {n_low_tdc}  "
@@ -777,6 +815,109 @@ def write_dihedral_restraints(distributions, per_res_TDC, per_res_stats=None,
         print(f"  WARNING: max index {max_idx} > {n_atoms} — check mapping!\n")
 
     return n_written
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# 6b.  PEPTIDES THAT ARE TURNED OVER IN THE STARTING MODEL
+# ══════════════════════════════════════════════════════════════════════════════
+
+def _read_restraints(itp_file, offset=0):
+    """{(kind, index of C): (atom indices from 0, target)} of the PHI, PSI and OMEGA restraints; C is the carbonyl
+    carbon of the peptide that the restraint turns."""
+    carbonyl, kind, restraints = {'PSI': 2, 'OMEGA': 1, 'PHI': 0}, '', {}
+    with open(itp_file) as f:
+        for line in f:
+            words = line.split()
+            if line.startswith('; ') and len(words) > 1 and words[1] in carbonyl:
+                kind = words[1]
+            elif kind and words and words[0].isdigit():
+                atoms = [int(w) - 1 + offset for w in words[:4]]
+                restraints[(kind, atoms[carbonyl[kind]])] = (atoms, float(words[5]))
+                kind = ''
+    return restraints
+
+
+def _box(dimensions):
+    """box for distances and angles, None for the 1 Å (or no) box of a structure without one"""
+    return dimensions if dimensions is not None and min(dimensions[:3]) > 5 else None
+
+
+def turn_opposed_peptides(pdb_file, itp_files, output_pdb=None):
+    """
+    Turn over the peptides that their ψ(i) and φ(i+1) restraints would pull in opposite directions.
+
+    A peptide turns about the line between its two CA atoms, which changes ψ(i) and φ(i+1) by opposite amounts. A
+    restraint takes the shorter way round. Where the last CG frame has a peptide turned over compared with the
+    trajectory average, both shorter ways can have the same sign: the peptide then stops halfway, or its ω turns by
+    360° or to cis. Such a peptide is turned here, before the minimisation, to the angle that suits both restraints best,
+    if that brings ψ and φ together at least 90° closer to their targets. Only for peptides that are held trans, and not
+    before proline. The molecules may be split over the box edge (mdrun writes them so after a minimisation).
+
+    Parameters
+    ----------
+    pdb_file   : str   structure with the molecules of itp_files in this order, from the first atom on
+    itp_files  : list  (restraints file, number of atoms before its molecule)
+    output_pdb : str   written if a peptide is turned (default: pdb_file itself)
+
+    Returns
+    -------
+    list of the turned peptides, e.g. ['SER208-TRP209']
+    """
+    with open(pdb_file) as f:
+        lines = f.readlines()
+    rows = [k for k, line in enumerate(lines) if line.startswith(('ATOM', 'HETATM'))]
+    xyz  = np.array([[float(lines[k][30 + 8 * m:38 + 8 * m]) for m in range(3)] for k in rows])
+    cryst = next((line for line in lines if line.startswith('CRYST1')), None)
+    box   = _box(np.array([float(x) for x in cryst[6:54].split()[:6]], dtype=np.float32)) if cryst else None
+
+    def nearest(vectors):
+        """the same vectors between the nearest periodic images"""
+        return vectors if box is None else minimize_vectors(vectors, box)
+
+    def missing(restraint, coords):
+        """shortest way from the present angle to the target"""
+        atoms, target = restraint
+        angle = float(np.degrees(calc_dihedrals(*coords[atoms].astype(np.float32), box=box)))
+        return (target - angle + 180) % 360 - 180
+
+    turned = []
+    for itp_file, offset in itp_files:
+        restraints = _read_restraints(itp_file, offset)
+        for (kind, c), psi in sorted(restraints.items(), key=lambda item: item[0][1]):
+            phi, omega = restraints.get(('PHI', c)), restraints.get(('OMEGA', c))
+            if kind != 'PSI' or phi is None or omega is None or omega[1] != 180:
+                continue
+            d_psi, d_phi = missing(psi, xyz), missing(phi, xyz)
+            if d_psi * d_phi <= 0 or abs(d_psi) + abs(d_phi) <= 180:
+                continue
+            ca, ca_next = psi[0][1], phi[0][2]
+            group = list(range(c, ca_next))   # C, O, N and its hydrogen; proline also has ring atoms here
+            names = [lines[rows[k]][12:16].strip() for k in group]
+            if names[:3] != ['C', 'O', 'N'] or names[3:] not in (['HN'], ['H']):
+                continue
+            axis = nearest(xyz[ca_next] - xyz[ca])
+            if not 2.5 < np.linalg.norm(axis) < 4.5:
+                continue
+            axis = axis / np.linalg.norm(axis)
+            arm, best = nearest(xyz[group] - xyz[ca]), (d_psi ** 2 + d_phi ** 2, abs(d_psi) + abs(d_phi), xyz)
+            for angle in np.radians(np.arange(0, 360, 5)):
+                trial = xyz.copy()
+                trial[group] = xyz[ca] + (arm * np.cos(angle) + np.cross(axis, arm) * np.sin(angle)
+                                          + np.outer(arm.dot(axis), axis) * (1 - np.cos(angle)))
+                left = [abs(missing(psi, trial)), abs(missing(phi, trial))]
+                if left[0] ** 2 + left[1] ** 2 < best[0]:
+                    best = (left[0] ** 2 + left[1] ** 2, sum(left), trial)
+            if abs(d_psi) + abs(d_phi) - best[1] < 90:
+                continue
+            xyz = best[2]
+            turned.append('-'.join(lines[rows[k]][17:21].strip() + lines[rows[k]][22:26].strip() for k in (ca, ca_next)))
+
+    if turned:
+        for k, position in zip(rows, xyz):
+            lines[k] = lines[k][:30] + '{:8.3f}{:8.3f}{:8.3f}'.format(*position) + lines[k][54:]
+        with open(output_pdb or pdb_file, 'w') as f:
+            f.writelines(lines)
+    return turned
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -1156,7 +1297,7 @@ def plot_overall_ramachandran(distributions, per_res_TDC, prefix='protein'):
 # 10.  INSTRUCTIONS PRINTER
 # ══════════════════════════════════════════════════════════════════════════════
 
-def print_restraints_instructions(itp_file):
+def print_restraints_instructions(itp_file, start_pdb='final_cg2at_de_novo.pdb'):
     """Print step-by-step GROMACS instructions after generating ITP."""
     sep = '=' * 70
     print(f"\n{sep}")
@@ -1179,7 +1320,7 @@ STEP 1 — Add restraints to the molecule topology
 
 STEP 2 — Run energy minimisation (remove clashes first)
 
-  gmx grompp -f minim.mdp -c final_cg2at_de_novo.pdb \\
+  gmx grompp -f minim.mdp -c {start_pdb} \\
              -p topol_final.top -o minim.tpr
   gmx mdrun -v -deffnm minim -ntmpi 1 -ntomp 4
 
@@ -1261,6 +1402,8 @@ Conservative kmax (default):
                    help=f'Force constant decay scale degrees (default: {SIG_INFLECTION})')
     p.add_argument('--dphi',  type=float, default=None,
                    help='Fixed dphi tolerance degrees (default: adaptive)')
+    p.add_argument('--komega', type=float, default=K_OMEGA,
+                   help=f'Force constant that keeps the peptide bonds trans, 0 = off (default: {K_OMEGA})')
     p.add_argument('--min-samples', type=int, default=MIN_SAMPLES_UNIMODAL,
                    help=f'Min frames for multimodality check (default: {MIN_SAMPLES_UNIMODAL})')
     p.add_argument('--no-plots', action='store_true',
@@ -1326,8 +1469,14 @@ def main():
             tdc_low     = TDC_LOW,
             fixed_dphi  = args.dphi,
             min_samples = args.min_samples,
+            k_omega     = args.komega,
         )
-        print_restraints_instructions(args.o)
+        start_pdb = os.path.splitext(args.o)[0] + '_start.pdb'
+        turned    = turn_opposed_peptides(args.aa, [(args.o, 0)], start_pdb)
+        if turned:
+            print(f"  Turned over {len(turned)} peptides that are the other way round in most of the trajectory: "
+                  f"{', '.join(turned)}\n  Start from this structure: {start_pdb}")
+        print_restraints_instructions(args.o, start_pdb if turned else args.aa)
         return
 
     # ── Standard mode: backbone PDB + plots ──────────────────────────────────

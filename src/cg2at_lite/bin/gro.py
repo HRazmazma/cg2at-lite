@@ -1142,6 +1142,8 @@ def write_final_gro(final_pdb):
 #### input names the atoms of every final structure (de novo and aligned)
     tpr = g_var.merged_directory+'MIN/merged_cg2at_de_novo_minimised.tpr'
     final_gro = final_pdb[:-len('.pdb')]+'.gro'
+    if 'PROTEIN' in g_var.system and os.path.exists(final_pdb):
+        at_mod_p.label_protein_chains(final_pdb)
     if not os.path.exists(final_pdb) or not os.path.exists(tpr):
         return None
 #### the PDB is the result already written: a .gro that cannot be written is reported, and the run carries on

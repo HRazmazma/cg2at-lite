@@ -1222,22 +1222,16 @@ def print_sequnce_info_header(rep_val, rep, to_print, counter, index):
     if rep_val == 0:
         to_print += '\nCG chain: '+str(index)+'\n'
     else:
-        if index not in g_var.cg_chain_group:
-            return rep, to_print+'\nAT chain: '+str(index)+' -> not in the CG protein\n', 0
-        cg_chain = g_var.cg_chain_group[index]
-        to_print += '\nAT chain: '+str(index)+' -> Group '+str(g_var.group_chains.get(cg_chain, 'none'))+' -> CG chain '+str(cg_chain)+'\n'
-        if len(g_var.atomistic_protein_input_aligned[g_var.cg_chain_group[index]].keys()) > 1:
-            for seq in list(g_var.atomistic_protein_input_aligned[g_var.cg_chain_group[index]].keys()):
-                chain_max = int(seq.split(':')[1])
-            chain_max = np.max(chain_max)
-            seq_range = list(g_var.atomistic_protein_input_aligned[g_var.cg_chain_group[index]].keys())[counter].split(':')
-            rep[index] = ['-']*int(seq_range[0])+rep[index]+['-']*(chain_max-int(seq_range[1]))
-            counter += 1
-        else:
-            seq_range = list(g_var.atomistic_protein_input_aligned[g_var.cg_chain_group[index]].keys())[counter].split(':')
-            if int(seq_range[0]) > 0:
-                rep[index] = ['-']*int(seq_range[0])+rep[index]
-            counter = 0
+        chain_cg = g_var.cg_chain_group.get(index)
+        if chain_cg is None:
+            to_print += '\nAT chain: '+str(index)+' -> not in the CG protein\n'
+            return rep, to_print, counter
+        to_print += '\nAT chain: '+str(index)+' -> Group '+str(g_var.group_chains.get(chain_cg))+' -> CG chain '+str(chain_cg)+'\n'
+    #### a CG chain can hold several supplied chains, the parts of a chain with gaps, in the order they were supplied
+        parts = sorted(number for number, chain in g_var.cg_chain_group.items() if chain == chain_cg)
+        ranges = [[int(end) for end in part.split(':')] for part in g_var.atomistic_protein_input_aligned[chain_cg]]
+        start, end = ranges[parts.index(index)]
+        rep[index] = ['-']*start+rep[index]+['-']*(max(last for _, last in ranges)-end)
     return rep, to_print, counter
 
 
