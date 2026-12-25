@@ -284,6 +284,12 @@ The `-swap` flag allows simple mutations or residue substitutions during convers
 
 ---
 
+### Gō-Model Proteins
+
+The virtual sites that `martinize2 -go` adds to the protein (named `CA` by default, `VS` for the high-resolution model) stand for no atoms. CG2AT2 ignores them, so a Gō-model system can be given to `-c` as it is.
+
+---
+
 ### Protein Chain Fitting
 
 For multimeric proteins, CG2AT2 offers several rigid-body fitting strategies:
