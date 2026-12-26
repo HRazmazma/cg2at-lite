@@ -182,23 +182,28 @@ def check_new_box(coord,box, new_box):
                 return True
     return False
 
-def real_box_vectors(box_vec):
+def box_vectors(box_vec):
     x, y, z, yz, xz, xy = [float(i) for i in box_vec.split()[1:7]]
     # return real-space vector
     cyz, cxz, cxy, sxy = math.cos(np.radians(yz)), math.cos(np.radians(xz)), math.cos(np.radians(xy)) , math.sin(np.radians(xy))
     wx, wy             = z*cxz, z*(cyz-cxz*cxy)/sxy
     wz                 = math.sqrt(z**2 - wx**2 - wy**2)
-    g_var.r_b_vec = np.array([[x, 0, 0], [y*cxy, y*sxy, 0], [wx, wy, wz]]).T
+    return np.array([[x, 0, 0], [y*cxy, y*sxy, 0], [wx, wy, wz]]).T
+
+def real_box_vectors(box_vec):
+    g_var.r_b_vec = box_vectors(box_vec)
     g_var.r_b_inv = np.linalg.inv(g_var.r_b_vec).T
 
-def brute_mic(p1, p2):
+def brute_mic(p1, p2, box=None):
+#### p2, or its periodic image within 10 A of p1 if p2 is further away than that. The box is that of the CG system by default
+    box = g_var.r_b_vec if box is None else box
     result = None
     n = 2
     if gen.calculate_distance(p1, p2) > 10:
         for x in range(-n, n+1):
             for y in range(-n, n+1):
                 for z in range(-n, n+1):
-                    rp = p2+np.dot(g_var.r_b_vec, [x,y,z])
+                    rp = p2+np.dot(box, [x,y,z])
                     d = gen.calculate_distance(p1, rp)
                     if (result is None) or (result[1] > d):
                         result = (rp, d)
@@ -279,6 +284,25 @@ def first_conformer(pdb_lines, numbers):
         kept_numbers.append(number)
     return kept, kept_numbers
 
+def supplied_box(pdb_lines, supplied):
+    """(can its chains be cut, box vectors) of a supplied structure, from the lines of its editconf copy.
+
+    A frame of a simulation can have chains that are cut at the edge of its box. This is seldom the box of the CG system,
+    which was used before: the part behind the cut then stayed a box length away, or was off by the difference of the
+    two boxes. Without a box in the file it is still the one of the CG system (None). The chains of a crystal structure
+    are whole, and its unit cell is no simulation box: the next copy of a chain can be very near.
+    """
+    original = g_var.input_directory + gen.path_leaf(supplied)[1]
+    if original.endswith('.pdb') and os.path.exists(original):
+        with open(original, 'r') as handle:
+            cell = [line for line in handle if line.startswith('CRYST1')]
+        if cell and cell[0][55:66].strip() not in ['', 'P 1', 'P1']:
+            return False, None
+    cell = [line for line in pdb_lines if line.startswith('CRYST1')]
+    if not cell or min(float(length) for length in cell[0].split()[1:4]) < 10:
+        return True, None
+    return True, box_vectors(cell[0])
+
 def read_in_atomistic(protein: str, chain_lengths: Optional[list] = None) -> tuple:
     """Read an atomistic PDB into a nested residue/atom dictionary.
 
@@ -301,8 +325,10 @@ def read_in_atomistic(protein: str, chain_lengths: Optional[list] = None) -> tup
     with open(protein, 'r') as pdb_input:
         pdb_lines_raw = pdb_input.readlines()
         numbers = None
+        can_be_cut, box = True, None
         supplied = re.fullmatch(r'AT_INPUT_(\d+)\.pdb', os.path.basename(protein))
         if supplied:
+            can_be_cut, box = supplied_box(pdb_lines_raw, g_var.args.a[int(supplied[1])])
             pdb_lines_raw, numbers = first_conformer(pdb_lines_raw,
                                                      input_residue_numbers(pdb_lines_raw, g_var.args.a[int(supplied[1])]))
         pdb_lines_atoms = filter_input(pdb_lines_raw, False)
@@ -319,9 +345,9 @@ def read_in_atomistic(protein: str, chain_lengths: Optional[list] = None) -> tup
                     if line_sep['atom_name'] in ['OT', 'O1', 'O2']:
                         line_sep['atom_name'] = 'O'
                     # PBC fix using previous atom coordinate
-                    if prev_atom_coord is not None:
+                    if prev_atom_coord is not None and can_be_cut:
                         line_sep['x'], line_sep['y'], line_sep['z'] = brute_mic(
-                            prev_atom_coord, [line_sep['x'], line_sep['y'], line_sep['z']]
+                            prev_atom_coord, [line_sep['x'], line_sep['y'], line_sep['z']], box
                         )
                     if line_sep['residue_id'] != line_sep_prev['residue_id']:
                         dir_list = list(g_var.res_top[line_sep['residue_name']]['CONNECT']['atoms'].values())
