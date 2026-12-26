@@ -79,31 +79,41 @@ def _backbone_residues(universe):
     return residues
 
 
-def _extract_phi_psi(universe, residues):
-#### φ/ψ per frame for one chain, no dihedrals across chain breaks
+def _extract_phi_psi(universe, chains):
+#### φ/ψ per frame for every chain, no dihedrals across chain breaks. The trajectory is read once for all chains: one of
+#### a whole system can be many GB
     from MDAnalysis.lib.distances import calc_dihedrals
     def index(name, res_list):
-        return np.array([res.atoms.select_atoms('name '+name)[0].index for res in res_list])
-    n_res = len(residues)
-    dist = {i+1: {'resname': res.resname, 'phi': [], 'psi': []} for i, res in enumerate(residues)}
-    if n_res < 2:
-        return dist, 0
-    c_prev, n_cur, ca_cur, c_cur = index('C', residues[:-1]), index('N', residues[1:]), index('CA', residues[1:]), index('C', residues[1:])
-    n_psi, ca_psi, c_psi, n_next = index('N', residues[:-1]), index('CA', residues[:-1]), index('C', residues[:-1]), index('N', residues[1:])
+        return [res.atoms.select_atoms('name '+name)[0].index for res in res_list]
+    phi_atoms, psi_atoms = [[], [], [], []], [[], [], [], []]
+    for residues in chains:
+        n, ca, c = (index(name, residues) for name in ['N', 'CA', 'C'])
+        for atoms, part in zip(phi_atoms, [c[:-1], n[1:], ca[1:], c[1:]]):
+            atoms.extend(part)
+        for atoms, part in zip(psi_atoms, [n[:-1], ca[:-1], c[:-1], n[1:]]):
+            atoms.extend(part)
+    phi_atoms, psi_atoms = np.array(phi_atoms, dtype=int), np.array(psi_atoms, dtype=int)
     args = g_var.args
-    times = np.array([ts.time for ts in universe.trajectory])
-    start = 0 if args.refine_b <= 0 else int(np.searchsorted(times, args.refine_b))
-    stop = None if args.refine_e < 0 else int(np.searchsorted(times, args.refine_e, side='right'))
+    start, stop = 0, None
+    if args.refine_b > 0 or args.refine_e >= 0:
+        times = np.array([ts.time for ts in universe.trajectory])
+        start = 0 if args.refine_b <= 0 else int(np.searchsorted(times, args.refine_b))
+        stop = None if args.refine_e < 0 else int(np.searchsorted(times, args.refine_e, side='right'))
     phi, psi = [], []
     for ts in universe.trajectory[start:stop:args.refine_step]:
-        pos = universe.atoms.positions
-        phi.append(calc_dihedrals(pos[c_prev], pos[n_cur], pos[ca_cur], pos[c_cur], box=ts.dimensions))
-        psi.append(calc_dihedrals(pos[n_psi], pos[ca_psi], pos[c_psi], pos[n_next], box=ts.dimensions))
-    phi, psi = np.degrees(np.array(phi)), np.degrees(np.array(psi))
-    for i in range(n_res):
-        dist[i+1]['phi'] = phi[:, i-1] if i > 0 else np.array([])
-        dist[i+1]['psi'] = psi[:, i] if i < n_res-1 else np.array([])
-    return dist, len(phi)
+        pos = ts.positions
+        phi.append(calc_dihedrals(*pos[phi_atoms], box=ts.dimensions))
+        psi.append(calc_dihedrals(*pos[psi_atoms], box=ts.dimensions))
+    n_frames = len(phi)
+    phi, psi = (np.degrees(np.array(angle)).reshape(n_frames, phi_atoms.shape[1]) for angle in [phi, psi])
+    dists, k = [], 0
+    for residues in chains:
+        dist = {i+1: {'resname': res.resname, 'phi': np.array([]), 'psi': np.array([])} for i, res in enumerate(residues)}
+        for i in range(1, len(residues)):
+            dist[i+1]['phi'], dist[i]['psi'] = phi[:, k], psi[:, k]
+            k += 1
+        dists.append(dist)
+    return dists, n_frames
 
 
 def compute_tdc():
@@ -123,14 +133,17 @@ def compute_tdc():
                          str(n_cg)+' protein residues. Use -refine_top to supply the trajectory topology')
     log = g_var.working_dir+'PROTEIN/TDC_scores.dat'
     pos, n_conf = 0, {'HIGH': 0, 'MEDIUM': 0, 'LOW': 0}
+    chain_residues = {}
+    for chain, resnames in cg_chains.items():
+        chain_residues[chain] = residues[pos:pos+len(resnames)]
+        pos += len(resnames)
+    dists, n_frames = _extract_phi_psi(universe, list(chain_residues.values()))
     with open(log, 'w') as log_out:
-        for chain, resnames in cg_chains.items():
-            chain_res = residues[pos:pos+len(resnames)]
-            pos += len(resnames)
+        for (chain, resnames), dist in zip(cg_chains.items(), dists):
+            chain_res = chain_residues[chain]
             mismatch = sum(1 for res, resname in zip(chain_res, resnames) if res.resname != resname)
             if mismatch and args.v >= 1:
                 print('Chain '+str(chain)+': '+str(mismatch)+' residue names differ between trajectory and CG input')
-            dist, n_frames = _extract_phi_psi(universe, chain_res)
             global_tdc, global_weight, tdc, weight, stats = tdg.compute_TDC(dist)
             tdc_chains[chain] = {'dist': dist, 'tdc': tdc, 'stats': stats}
             for value in tdc.values():
