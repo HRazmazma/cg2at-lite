@@ -1355,28 +1355,42 @@ def run_nvt(input_file):
     write_final('merged_cg2at_de_novo_nvt.pdb', 'final_cg2at_de_novo')
     print('Completed NVT, please find final de_novo system: \n'+g_var.final_dir+'final_cg2at_de_novo.pdb (and .gro)')
 
+#### restraint levels for steering the protein to the user's structure; the gentle ones for a structure far from the CG
+STEER_LEVELS = ['low', 'high', 'ultra']
+GENTLE_STEER_LEVELS = ['very_low', 'low', 'mid', 'high', 'very_high', 'ultra']
+
 def create_aligned():
     print('\nCreating aligned system') 
     at_mod.merge_system_pdbs('_aligned') ## create restraint positions for aligned system
     aligned_atoms, chain_count = read_in.read_in_atomistic(g_var.working_dir+'PROTEIN/PROTEIN_aligned_merged.pdb',
                                                            at_mod_p.cg_chain_lengths()) ## reads in final pdb
     rmsd = at_mod_p.RMSD_measure_de_novo(aligned_atoms) ## gets rmsd of de novo
-    for chain in rmsd:
-        if rmsd[chain] > 3:
-            print('Your aligned structure is quite far from the CG, therefore running gentle steering\n')
-            print_rmsd(rmsd)
-            steer = ['very_low', 'low', 'mid', 'high', 'very_high', 'ultra']
-            break
-        else:
-            steer = ['low', 'high', 'ultra']
+    steer = STEER_LEVELS
+    if any(rmsd[chain] > 3 for chain in rmsd):
+        print('Your aligned structure is quite far from the CG, therefore running gentle steering\n')
+        print_rmsd(rmsd)
+        steer = GENTLE_STEER_LEVELS
 
-    final_file = run_steer(steer, g_var.merged_directory+'checked_ringed_lipid_de_novo')
-    if final_file:
-        write_final(final_file, 'final_cg2at_aligned')
-    else:
-        final_file = run_steer(['very_low', 'low', 'mid', 'high', 'very_high', 'ultra'], g_var.merged_directory+'checked_ringed_lipid_de_novo')
-        print('Completed alignment, please find final aligned system: \n'+g_var.final_dir+'final_cg2at_aligned.pdb (and .gro)')
-        write_final(final_file, 'final_cg2at_aligned')
+    initial = g_var.merged_directory+'checked_ringed_lipid_de_novo'
+    reached = run_steer(steer, initial)
+    if reached != steer[-1] and steer is STEER_LEVELS:
+        print('Your aligned structure may be quite far from the CG input')
+        print('Restarting with gentler restraints')
+        rmtree(g_var.merged_directory+'STEER')
+        steer = GENTLE_STEER_LEVELS
+        reached = run_steer(steer, initial)
+#### the aligned system is an extra: without it the de novo system is complete, and the run carries on to its reports
+    if reached is None:
+        print('\nWARNING: there is no aligned system, your aligned structure is too far from the CG input. '
+              'The de novo system is not affected: '+g_var.final_dir+'final_cg2at_de_novo.pdb (and .gro)')
+        return
+    write_final(g_var.merged_directory+'STEER/merged_cg2at_aligned_steer_'+reached+'.pdb', 'final_cg2at_aligned')
+    if reached != steer[-1]:
+        print('\nWARNING: your aligned structure may be too far from the CG input. The aligned system is from the last restraints '
+              'that worked ('+reached.replace('_',' ')+', '+str(steer.index(reached)+1)+' of '+str(len(steer))+' steps), so the '
+              'protein is close to your structure but not on it, and can be strained. Check it before you use it. '
+              'The de novo system is not affected')
+    print('Completed alignment, please find final aligned system: \n'+g_var.final_dir+'final_cg2at_aligned.pdb (and .gro)')
 
 def print_rmsd(rmsd):
     print('\n{0:^25}{1:^10}'.format('chain','RMSD ('+chr(197)+')'))
@@ -1385,21 +1399,16 @@ def print_rmsd(rmsd):
     print()
 
 def run_steer(steer, initial):
-    for res_val, restraint in enumerate(steer):
-        if not os.path.exists(g_var.merged_directory+'STEER/merged_cg2at_aligned_steer_'+restraint+'pdb'):
-            if res_val == 0:
-                equil = steer_to_aligned('aligned', restraint, initial, first=True)
-            else:
-                equil = steer_to_aligned('aligned', restraint, g_var.merged_directory+'STEER/merged_cg2at_aligned_steer_'+steer[res_val-1])
-            if equil:
-                print('Steering to aligned failed at: '+restraint)
-                if len(steer) > 5:
-                    print('Your aligned structure may be too far from the CG input')
-                    print('The closest the script can get, is found in the FINAL directory')
-                    return g_var.merged_directory+'STEER/merged_cg2at_aligned_steer_'+steer[res_val]+'.pdb'
-                else:
-                    print('Your aligned structure may be quite far from the CG input')
-                    print('Restarting with gentler restraints')
-                    rmtree(g_var.merged_directory+'STEER')
-                    return False 
-    return g_var.merged_directory+'STEER/merged_cg2at_aligned_steer_'+steer[-1]+'.pdb'
+#### steers through the restraint levels, each from the structure of the one before; returns the last level that
+#### worked: steer[-1] if all did, None if the first one failed
+    reached = None
+    for restraint in steer:
+        if reached is None:
+            failed = steer_to_aligned('aligned', restraint, initial, first=True)
+        else:
+            failed = steer_to_aligned('aligned', restraint, g_var.merged_directory+'STEER/merged_cg2at_aligned_steer_'+reached)
+        if failed or not os.path.exists(g_var.merged_directory+'STEER/merged_cg2at_aligned_steer_'+restraint+'.pdb'):
+            print('Steering to aligned failed at: '+restraint.replace('_',' '))
+            break
+        reached = restraint
+    return reached

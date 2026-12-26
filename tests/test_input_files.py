@@ -7,6 +7,7 @@
   - an input file changed after the first run, or two of the same name, was ignored without a word
   - -refine added to a folder of an earlier run was reported as done, but not used, and FINAL kept the old model
   - a space in the path of the output folder stopped GROMACS with an unrelated message
+  - a chain cut by the box edge of the supplied structure was joined with the box of the CG system
 No GROMACS needed.
 
 Run from the repository root with:  python -m unittest discover tests
@@ -115,6 +116,44 @@ class TestSuppliedStructure(InputFiles):
     def test_file_without_protein(self):
         with self.assertRaisesRegex(self.InputError, 'no protein residues'):
             self.read([(1, 'LIG', {})])
+
+    def read_cut(self, cell, moved, original=None):
+        """x and y of the CA atoms of ten residues, the last five moved by (x, y), as from a frame of a simulation with
+        this CRYST1 line; original: that line in the user's .pdb file, which is a .gro file without it"""
+        g, lines = self.g, []
+        residues = [(number, 'ALA', {}) for number in range(1, 11)]
+        self.read(residues)     #### sets the residue up, and the box of the CG system: 500 A
+        for line in pdb(residues, renumber=True).splitlines(keepends=True):
+            if line.startswith('ATOM') and int(line[22:26]) > 4:
+                line = '{}{:8.3f}{:8.3f}{}'.format(line[:30], float(line[30:38])+moved[0], float(line[38:46])+moved[1], line[46:])
+            lines.append(line)
+        name = 'frame.gro' if original is None else 'frame.pdb'
+        self.write(g.input_directory + name, 'not read\n0\n' if original is None else original + ''.join(lines))
+        path = self.write(g.input_directory + 'AT_INPUT_0.pdb', cell + ''.join(lines))
+        g.chain_count = 0
+        with mock.patch.object(g.args, 'a', ['/somewhere/' + name]):
+            chains = self.read_in.read_in_atomistic(path)[0]
+        return [[round(float(x), 1) for x in atom['coord'][:2]] for chain in chains.values() for residue in chain.values()
+                for atom in residue.values() if atom['atom'] == 'CA']
+
+    def test_chain_cut_by_the_box_of_the_supplied_structure(self):
+        whole, cut = [[round(3.8 * i, 1), 0.0] for i in range(10)], '{:<6}{:9.3f}{:9.3f}{:9.3f}{:7.2f}{:7.2f}{:7.2f} P 1           1\n'
+        box = cut.format('CRYST1', 60, 70, 80, 90, 90, 90)
+        self.assertEqual(self.read_cut(box, (0, 0)), whole)
+        self.assertEqual(self.read_cut(box, (-60, 0)), whole)
+        self.assertEqual(self.read_cut(box, (60, -70)), whole)
+        self.assertEqual(self.read_cut(box, (-60, 0), original=box), whole)
+        # a triclinic box, its second vector at 60 degrees: (30, 52)
+        self.assertEqual(self.read_cut(cut.format('CRYST1', 60, 60, 60, 90, 90, 60), (-30, -51.962)), whole)
+        # no box in the file: that of the CG system, as before
+        for none in ('', cut.format('CRYST1', 0, 0, 0, 90, 90, 90), cut.format('CRYST1', 1, 1, 1, 90, 90, 90)):
+            self.assertEqual(self.read_cut(none, (-500, 0)), whole)
+
+    def test_crystal_is_not_joined_to_the_next_cell(self):
+        # residues are missing after the fifth: those behind the gap are 20 A away, their copy in the next cell only 6 A
+        cell = 'CRYST1   26.000   70.000   80.000  90.00  90.00  90.00 P 21 21 21    4\n'
+        gap = [[round(3.8 * i + (20 if i > 4 else 0), 1), 0.0] for i in range(10)]
+        self.assertEqual(self.read_cut(cell.replace('P 21 21 21', 'P 1       '), (20, 0), original=cell), gap)
 
     def test_residue_numbers_of_the_file(self):
         chains = self.read([(number, 'ALA', {'CB': 'AB'}) for number in (5, 6, 8, 9)])

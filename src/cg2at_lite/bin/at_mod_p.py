@@ -1076,7 +1076,7 @@ def write_RMSD():
 
     seg_rmsd = None
     if g_var.user_at_input and 'PROTEIN' in g_var.cg_residues: 
-        if g_var.args.o in ['all', 'align']: 
+        if g_var.args.o in ['all', 'align'] and os.path.exists(g_var.final_dir+'final_cg2at_aligned.pdb'):
             at_input_atoms, chain_count = read_in.read_in_atomistic(g_var.final_dir+'final_cg2at_aligned.pdb', cg_chain_lengths())
             RMSD_aligned = RMSD_measure_de_novo(at_input_atoms)   
             seg_rmsd = RMSD_measure_aligned(at_input_atoms)   
