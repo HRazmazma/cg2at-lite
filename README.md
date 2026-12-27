@@ -82,6 +82,8 @@ All other dependencies (`argparse`, `copy`, `glob`, `math`, `multiprocessing`, `
 
 ## Quick Start
 
+For high-resolution Martini 3 proteins, [`docs/tutorial.md`](docs/tutorial.md) goes through a conversion step by step: one chain, complexes, and whole membrane systems.
+
 **Minimal run** (CG structure only):
 ```bash
 cg2at_lite -c cg_input.gro
@@ -309,7 +311,7 @@ cg2at_lite -c cg.gro -a protein.pdb -group 0,2 1,3
 ```
 
 - `-vv` lists the chains of the supplied structure with the CG chain each one is placed on. A CG chain that is in no group is fitted on its own.
-- Identical chains can be in any order in the supplied structure: they are matched by position. Copies the CG protein does not have are left out. CG2AT2 warns if the chains do not fit the CG system as grouped.
+- Identical chains can be in any order in the supplied structure: with `-group` they are matched by position, otherwise by their shape if the copies are bent differently. Copies the CG protein does not have are left out. CG2AT2 warns if the chains do not fit the CG system as grouped.
 - Residues can be missing in the supplied structure, also inside a chain: those residues are taken from the CG structure.
 - Of atoms with alternate locations (A, B) the first is used. Hydrogens are not read, so the protonation of histidines (`HSD`, `HSE`, `HSP`, `HID`, `HIE`, `HIP`) is not kept. Check the histidines in the final topology.
 - Chains in contact across the periodic boundary are put side by side. This is skipped with `-box`.
@@ -446,7 +448,7 @@ How it fits into the pipeline:
 1. After the protein is built, the trajectory backbone is split into the same chains as the CG input and TDC is scored per chain (`PROTEIN/TDC_scores.dat`). No dihedrals are taken across chain breaks.
 2. After `pdb2gmx`, a `PROTEIN_<chain>_dihre.itp` is written for each chain, numbered within that chain's molecule. Each `PROTEIN_<chain>.itp` includes it under `#ifdef DIHEDRALPOSRES`, in the same way as the position restraint files. The file also holds every peptide bond trans (cis where it was built cis): where the last CG frame is far from the trajectory average, the φ/ψ restraints alone can turn a peptide bond over to cis. A peptide that ψ and φ of its two residues would pull in opposite directions is turned over in the starting model, before the minimisation (listed in `PROTEIN/dihedral_restraints.log`).
 3. The merged system is minimised as normal, then the de novo NVT runs with `-DDIHEDRALPOSRES` (alongside the usual CA position restraints) for `-refine_nvt` steps (default 50 ps instead of 5 ps). The restraints are not used for the aligned (`-a`) output, which only starts from the same minimised model.
-4. Ramachandran quality before (minimised) and after (restrained NVT) is reported, and the cis peptide bonds are listed.
+4. Ramachandran quality before (minimised) and after (restrained NVT) is reported, and the cis peptide bonds and the inverted centres (D-amino acids, and the CB of ILE and THR) are listed.
 
 | Flag | Default | Description |
 |---|---|---|
