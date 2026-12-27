@@ -159,6 +159,52 @@ class TestFitting(Multimer):
                 with self.subTest(order=order, group=group):
                     self.assertLess(max(self.place(target, supplied, group).values()), 0.01)
 
+    def bent(self, degrees, scale=1):
+        """a tetramer whose identical chains are bent in the middle by these angles, each by its own"""
+        chains = []
+        for chain, angle in zip([[{n: scale*(xyz-BOX/2) + BOX/2 for n, xyz in r.items()} for r in c] for c in tetramer()], degrees):
+            hinge = chain[LENGTH//2]['CA']
+            chains.append([{n: (xyz-hinge).dot(turn([1, 0.3, 0], angle if i > LENGTH//2 else 0)) + hinge for n, xyz in r.items()}
+                           for i, r in enumerate(chain)])
+        return chains
+
+    def test_identical_chains_of_another_shape_in_another_order(self):
+        # copies of a chain that are bent differently: without -group each was fitted as listed, on the wrong one
+        angles = [0, 70, 140, 210, 280]
+        target = self.bent(angles[:4], 3) + [[{n: xyz + [0, 0, 60] for n, xyz in r.items()} for r in self.bent([angles[4]], 3)[0]]]
+        moved = self.moved(target)
+        whole = lambda order: ({c: moved[o] for c, o in enumerate(order)}, None, dict(enumerate(order)))
+        gaps = {c: {r: moved[o][r] for r in range(a, b)} for c, (o, a, b) in
+                enumerate([(1, 0, 5), (1, 6, 12), (0, 0, 12), (3, 0, 7), (3, 8, 12), (4, 0, 12), (2, 0, 12)])}
+        cases = {'two exchanged': whole([1, 0, 2, 3, 4]), 'three': whole([0, 2, 3, 1, 4]), 'all five': whole([1, 2, 3, 4, 0]),
+                 'two pairs': whole([1, 0, 2, 4, 3]), 'one chain not supplied': whole([1, 2, 3, 0]),
+                 'chains with a gap': (gaps, 'AABCCDE', {0: 1, 1: 1, 2: 0, 3: 3, 4: 3, 5: 4, 6: 2})}
+        for name, (supplied, ids, expected) in cases.items():
+            with self.subTest(name), contextlib.redirect_stdout(io.StringIO()) as out:
+                off = self.place(target, supplied, None, ids)
+                self.assertEqual(self.g_var.cg_chain_group, expected)
+                self.assertLess(max(off.values()), 0.01)
+                self.assertIn('have different shapes', out.getvalue())
+        # a copy that is left over fits better than the one listed first
+        with contextlib.redirect_stdout(io.StringIO()):
+            off = self.place(target[:2], {0: moved[0], 1: moved[3], 2: moved[1]}, None)
+        self.assertEqual(self.g_var.cg_chain_group, {0: 0, 2: 1})
+        self.assertLess(max(off.values()), 0.01)
+
+    def test_the_order_is_kept_if_the_shape_does_not_tell(self):
+        moved = self.moved(self.bent([0, 0, 0, 0], 3))
+        for name, degrees in (('as supplied', [0, 0, 0, 0]), ('all fit badly', [170, 160, 175, 150])):
+            with self.subTest(name), contextlib.redirect_stdout(io.StringIO()) as out:
+                self.place(self.bent(degrees, 3), dict(enumerate(moved)), None)
+                self.assertEqual(self.g_var.cg_chain_group, {0: 0, 1: 1, 2: 2, 3: 3})
+                self.assertNotIn('another order', out.getvalue())
+        # with -group the position decides, not the shape
+        target = self.bent([0, 70, 0, 0], 3)
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            off = self.place(target, {c: self.moved(target)[o] for c, o in enumerate([1, 0, 3, 2])}, {0: 0, 1: 0})
+        self.assertLess(max(off.values()), 0.01)
+        self.assertNotIn('different shapes', out.getvalue())
+
     def test_copies_of_another_length_in_another_order(self):
         # only chains of the same length were compared: 23 A off
         whole = tetramer()

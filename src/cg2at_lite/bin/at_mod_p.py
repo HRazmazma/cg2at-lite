@@ -4,6 +4,7 @@ import os, sys
 import heapq
 import difflib
 import numpy as np
+from scipy.optimize import linear_sum_assignment
 from scipy.spatial import cKDTree
 from cg2at_lite.bin import gen, g_var, at_mod, read_in
 from cg2at_lite.bin.exceptions import CG2ATError, InputError, TopologyError
@@ -696,9 +697,73 @@ def place_by_position(placed, fits, sys_type):
                 places = without
         return places
 
-    #### 1. Parts on a CG chain that do not belong together
+    def place_by_shape(places, closer, share):
+        """Copies of a chain can have different shapes, each bent as its place needs. Then the shape shows which CG chain a
+        copy belongs on, also if every CG chain is fitted on its own. Finds the best of all orders, with the parts that are
+        on one CG chain moved together, and with the copies that have no place yet. An exchange of two or more copies is
+        made if it brings them this much closer to the CG (A), and their squared distances to less than this share."""
+        held = {}
+        for part, (chain, start) in places.items():
+            held.setdefault(chain, []).append((part, start))
+        now, copies = list(held), list(held.values())       #### the CG chain of every copy (None: no place yet), and its parts
+        for part in fits:
+            if fits[part] and part not in places and ids.count(ids[part]) == 1:
+                now.append(None)
+                copies.append([(part, 0)])
+        size = [sum(length[part] for part, _ in copy) for copy in copies]
+        def off(copy, chain, moved=0):
+            on = [rows.get((part, (chain, start+moved))) for part, start in copy]
+            return best_fit(sums[on].sum(axis=0))[2] if None not in on else np.inf
+        if all(chain is None or off(copy, chain) <= closer**2*residues for copy, chain, residues in zip(copies, now, size)):
+            return places
+        chains, where = list(seq_cg), {}
+        #### a row for every copy, and one for every CG chain that stays empty; a column for every CG chain, and one for
+        #### every copy that is not used. A copy only moves if that is worth it
+        away = np.full((len(copies), len(chains)), np.inf)
+        for row, copy in enumerate(copies):
+            for column, chain in enumerate(chains):
+                starts = [start for other, start in fits[copy[0][0]] if other == chain] if now[row] is None else [0]
+                if starts:
+                    where[row, chain] = min(starts, key=lambda start: off(copy, chain, start))
+                    away[row, column] = off(copy, chain, where[row, chain])
+        lengths = np.array([len(seq_cg[chain]) for chain in chains])
+        table = np.zeros((len(copies)+len(chains), len(chains)+len(copies)))
+        table[:len(copies), :len(chains)] = away + LEFT_OUT*(lengths-np.array(size)[:,None])
+        table[:len(copies), :len(chains)] += [[residues*(chain != old) for chain in chains] for residues, old in zip(size, now)]
+        table[len(copies):, :len(chains)] = LEFT_OUT*lengths
+        table[np.isinf(table)] = 1e12
+        best = [chains[column] if column < len(chains) else None for column in linear_sum_assignment(table)[1][:len(copies)]]
+        #### the copies that change places with each other, one exchange after another
+        for first in [row for row in range(len(copies)) if best[row] != now[row]]:
+            group, reached = {first}, {now[first], best[first]} - {None}
+            while True:
+                more = {row for row in range(len(copies)) if {now[row], best[row]} & reached} - group
+                if not more:
+                    break
+                group |= more
+                reached |= {chain for row in more for chain in (now[row], best[row])} - {None}
+            if first != min(row for row in group if best[row] != now[row]):
+                continue
+            def total(order):
+                used = [row for row in group if order[row] is not None]
+                return sum(away[row, chains.index(order[row])] for row in used), sum(size[row] for row in used)
+            (before, covered), (after, residues) = total(now), total(best)
+            if residues < covered or before-after <= closer**2*residues or after >= share*before:
+                continue
+            moves = {part: (best[row], start+where[row, best[row]]) for row in group if best[row] is not None for part, start in copies[row]}
+            dropped = [part for row in group if best[row] is None for part, _ in copies[row]]
+            changed = [part for part in sorted(moves) if places.get(part) != moves[part]]
+            places = {**{part: place for part, place in places.items() if part not in dropped}, **moves}
+            print('Identical chains of the supplied structure have different shapes, and they are in another order than in the CG '
+                  'system. Put on the CG chain with their shape: supplied chain '+', '.join('{} on CG chain {}'.format(part, moves[part][0])
+                  for part in changed)+' (RMSD {:.1f} -> {:.1f} A)'.format(np.sqrt(before/covered), np.sqrt(after/residues)))
+        return places
+
+    #### 1. Parts on a CG chain that do not belong together, and without -group the copies of a chain by their shape
     chains = {chain: chain for chain in seq_cg}
     placed = leave_out(exchange(placed, chains, 3), chains)
+    if len(set(groups.values())) == len(groups):
+        placed = place_by_shape(placed, 3, 0.7)
 
     #### 2. Several CG chains as one body: put the supplied chains on the CG chains one by one, and look how much of the
     #### rest is then within 20 A of a place. Of the best of these, keep the one with the lowest cost
