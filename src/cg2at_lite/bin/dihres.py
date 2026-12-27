@@ -242,10 +242,13 @@ def report():
         if al[idx]:
             refine.print_rama_summary('Aligned — '+label, al[idx])
     cis_lines = refine.cis_peptide_lines(before, after, aligned, chain_lengths)
+    chiral_lines = refine.chirality_lines(before, after, aligned, chain_lengths)
     print('\n  Cis peptide bonds\n'+'\n'.join(cis_lines))
+    print('\n  Inverted centres\n'+'\n'.join(chiral_lines))
     refine.write_quality_dat(final+'structure_quality_restrained.dat', dn[0], rest[0], al[0],
                              dn[1], rest[1], al[1], stats_pro_dn=dn[2], stats_pro_rest=rest[2],
-                             stats_pro_al=al[2], rmsd_data=rmsd_data, cis_lines=cis_lines)
+                             stats_pro_al=al[2], rmsd_data=rmsd_data, cis_lines=cis_lines,
+                             chiral_lines=chiral_lines)
     refine.plot_ramachandran(before, after, aligned, final+'ramachandran_restrained.png',
                              Z=Z, phi_bins=phi_bins, psi_bins=psi_bins,
                              rama500_general_data=rama500.get('general'))

@@ -1442,10 +1442,41 @@ def cis_peptide_lines(de_novo_pdb, restrained_pdb, aligned_pdb=None, chain_lengt
     return lines
 
 
+def find_inverted_centres(pdb_file, chain_lengths=None):
+    """Labels of the residues with an inverted centre: a D-amino acid (CA), or the CB of ILE or THR.
+
+    Seen from the hydrogen of the centre where there is one: in a strained model the centre itself can be
+    pushed just through the plane of its three neighbours, and it is back after the first ps of MD.
+    """
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        u        = mda.Universe(pdb_file)
+    residues = u.select_atoms("protein").residues
+    box      = u.dimensions if u.dimensions is not None and min(u.dimensions[:3]) > 5 else None
+    inverted = []
+    for chain, res in zip(_chain_labels(chain_lengths, len(residues)), residues):
+        xyz = dict(zip(res.atoms.names, res.atoms.positions))
+        for centre, around in (('CA', ('N', 'C', 'CB')), ('CB', {'ILE': ('CA', 'CG1', 'CG2'), 'THR': ('CA', 'OG1', 'CG2')}.get(res.resname))):
+            if not around or not {centre, *around} <= set(xyz):
+                continue
+            seen = xyz.get(centre.replace('C', 'H'), xyz[centre])
+            a, b, c = [xyz[name] - seen if box is None else minimize_vectors(xyz[name] - seen, box) for name in around]
+            if np.dot(np.cross(a, b), c) < 0:       # positive in natural amino acids
+                inverted.append(f"{chain}{res.resname}{res.resid} {centre}")
+    return inverted
+
+
+def chirality_lines(de_novo_pdb, restrained_pdb, aligned_pdb=None, chain_lengths=None):
+    """One line per structure with its inverted centres."""
+    return [f'  {label:<11}: ' + (', '.join(find_inverted_centres(pdb, chain_lengths)) or 'none')
+            for label, pdb in (('De novo', de_novo_pdb), ('Restrained', restrained_pdb), ('Aligned', aligned_pdb))
+            if pdb and os.path.exists(pdb)]
+
+
 def write_quality_dat(output_path, stats_dn, stats_rest, stats_al=None,
                        stats_gly_dn=None, stats_gly_rest=None, stats_gly_al=None,
                        stats_pro_dn=None, stats_pro_rest=None, stats_pro_al=None,
-                       rmsd_data=None, cis_lines=None):
+                       rmsd_data=None, cis_lines=None, chiral_lines=None):
     """
     Write structure_quality_restrained.dat.
     Includes Ramachandran statistics (General, GLY, PRO) and
@@ -1512,6 +1543,9 @@ def write_quality_dat(output_path, stats_dn, stats_rest, stats_al=None,
     if cis_lines:
         all_lines += [sep_line, 'CIS PEPTIDE BONDS (|ω| < 90°)\n', sep_line]
         all_lines += [line + '\n' for line in cis_lines]
+    if chiral_lines:
+        all_lines += [sep_line, 'INVERTED CENTRES (D-amino acids, ILE and THR side chains)\n', sep_line]
+        all_lines += [line + '\n' for line in chiral_lines]
 
     # ── RMSD section ─────────────────────────────────────────────────────────
     if rmsd_data:
@@ -2189,7 +2223,9 @@ def main():
 
     quality_dat = os.path.join(final_dir, OUT_QUALITY_DAT)
     cis_lines = cis_peptide_lines(outputs['de_novo_pdb'], out_pdb, outputs['aligned_pdb'], chain_lengths)
+    chiral_lines = chirality_lines(outputs['de_novo_pdb'], out_pdb, outputs['aligned_pdb'], chain_lengths)
     print('\n  Cis peptide bonds\n' + '\n'.join(cis_lines))
+    print('\n  Inverted centres\n' + '\n'.join(chiral_lines))
     write_quality_dat(
         quality_dat,
         stats_dn_g,   stats_rest_g,   stats_al_g,
@@ -2199,6 +2235,7 @@ def main():
         stats_pro_al  = stats_al_pro,
         rmsd_data     = rmsd_data,
         cis_lines     = cis_lines,
+        chiral_lines  = chiral_lines,
     )
     print(f"  Structure quality → {os.path.basename(quality_dat)}")
     timer.tick('Ramachandran quality assessment')

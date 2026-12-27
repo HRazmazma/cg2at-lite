@@ -297,6 +297,27 @@ class TestPeptideBonds(unittest.TestCase):
                          ['  De novo    : GLY4-SER5 (30°); before proline: GLY1-PRO2 (5°)',
                           '  Restrained : GLY4-SER5 (30°); before proline: GLY1-PRO2 (5°)'])
 
+    def test_report_lists_inverted_centres(self):
+        # around a centre at the origin: natural in the order N, C, CB (CA), and CA, OG1, CG2 (CB of THR)
+        three = [np.array(v) for v in ([1.4, 0, 0], [0, 1.4, 0], [0.3, 0.3, 1.4])]
+        def residue(number, name, shift, ca=1, cb=1):
+            n, c, b = [np.array([1, 1, ca])*v for v in three]
+            atoms = [('N', n), ('CA', 0*n), ('C', c), ('CB', b)]
+            if name == 'THR':       # the CB with its CA straight below, OG1 and CG2 on either side
+                side = np.array([0, cb, 0])
+                atoms += [('OG1', b+[1.3, 0, 0.5]+side), ('CG2', b+[1.3, 0, 0.5]-side)]
+            return [(name, number, {atom: xyz+[shift, 0, 0] for atom, xyz in atoms})]
+        box = residue(0, 'ALA', 0) + residue(1, 'ALA', 10, ca=-1) + residue(2, 'THR', 20) + residue(3, 'THR', 30, cb=-1)
+        found = self.refine.find_inverted_centres(write_pdb('chiral.pdb', box))
+        self.assertEqual(found, ['ALA1 CA', 'THR3 CB'])
+        self.assertEqual(self.refine.find_inverted_centres(write_pdb('two_chains.pdb', box), [1, 3]), ['B:ALA1 CA', 'B:THR3 CB'])
+        # strained: the CA is just past the plane of N, C and CB. The hydrogen tells if it is inverted
+        flat = lambda height: [('ALA', 0, {'N': [1.4, 0, 0], 'CA': [0, 0, 0.1], 'C': [-0.7, 1.2, 0], 'CB': [-0.7, -1.2, 0], 'HA': [0, 0, height]})]
+        self.assertEqual(self.refine.find_inverted_centres(write_pdb('strained.pdb', flat(-1))), [])
+        self.assertEqual(self.refine.find_inverted_centres(write_pdb('trapped.pdb', flat(1.1))), ['ALA0 CA'])
+        good = write_pdb('good.pdb', residue(0, 'ALA', 0))
+        self.assertEqual(self.refine.chirality_lines(good, good, None), ['  De novo    : none', '  Restrained : none'])
+
     def test_standalone_command_does_not_switch_on_the_pipeline_restraints(self):
         # both files restrain the same dihedrals; for a cis proline of the aligned model one says trans, the other cis
         folder = tempfile.mkdtemp(dir=TMP)
